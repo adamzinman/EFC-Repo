@@ -1,5 +1,19 @@
 # EFC Ignition Library
 
+## T_ Data Types — Members and Usage
+
+**Start here: [T_ Data Types — Complete Member Reference and Usage Guide](types/README.md).**
+
+The PCLib guide explains the `T_` data types, their purpose, every documented member's type, initial value and meaning, naming conventions, dependencies, and how to import and use them in Control Expert and Ignition.
+
+- [Type index and individual member tables](types/README.md#type-index)
+- [Control Expert import and setup](types/README.md#importing-into-control-expert)
+- [Ignition 8.1 UDT import, OPC parameters and use](types/README.md#ignition-81-perspective)
+- [Searchable member list (CSV)](types/PCLib_Members.csv)
+- [Control Expert DDT import (.xdd)](types/export/PCLib_CE_V16.2.xdd) · [Ignition UDT import (.json)](types/export/PCLib_Ignition81.json)
+
+Use `types/README.md` as the current starting point; `types/UDT Standards.md` is an older companion reference.
+
 ## Controls standards
 
 [EFC Controls Standard](controls-standard/README.md) lives in this repository as the primary document location, including the complete LaTeX sources, supporting files, [full released PDFs](controls-standard/pdf/), and [appendix PDFs](controls-standard/Appendix%20PDFs/). Commit source changes and their released PDFs together. The Google Drive folder is a legacy copy.
