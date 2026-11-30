@@ -130,7 +130,10 @@ def _definitions(root, model):
 
 def parse(data):
     """Parse the export: type definitions plus the HMI-flagged variables. Refuses an export with no HMI flags."""
-    root = ET.fromstring(data)
+    try:
+        root = ET.fromstring(data)
+    except (ET.ParseError, ValueError) as e:
+        raise ImportRefused("Invalid XSY XML: %s" % e)
     if root.tag != "VariablesExchangeFile":
         raise ImportRefused("not a Control Expert variables export (root is %s)" % root.tag)
     m = Model()
@@ -152,7 +155,10 @@ def parse(data):
 def _add_layouts(model, layouts):
     """Layout files (any Control Expert export or DDT exchange file) supply types the export lacks."""
     for data in layouts or []:
-        root = ET.fromstring(data)
+        try:
+            root = ET.fromstring(data)
+        except (ET.ParseError, ValueError) as e:
+            raise ImportRefused("Invalid type layout XML: %s" % e)
         extra = Model()
         _definitions(root, extra)
         for name, mem in list(extra.ddts.items()) + list(extra.fbs.items()):
@@ -482,6 +488,14 @@ def plan(data, tag_tree, types_tree, options=None):
     wanted = set()             # PLC identities the export still exposes
     new_docs = []              # (name, tagType, type, documentation) of tags this run creates
 
+    def reserve_tag(name, expr, folder, tag_type):
+        names = used.setdefault(folder, {})
+        if name in names:
+            p.skipped.append((expr, "name already used under %s" % folder))
+            return False
+        names[name] = tag_type
+        return True
+
     def atomic_here(name, expr, dt, comment, folder):
         wanted.add(expr)
         rec = atoms.get(expr)
@@ -494,8 +508,11 @@ def plan(data, tag_tree, types_tree, options=None):
             if rec["dataType"] and rec["dataType"] != dt:
                 p.conflicts.append((expr, "dataType %s in Ignition, %s in PLC; not changed"
                                     % (rec["dataType"], dt)))
+                return
             if sync_doc and comment and rec["documentation"] != comment:
                 p.tag_update.append((rec["path"], {"tagType": "AtomicTag", "documentation": comment}))
+            return
+        if not reserve_tag(name, expr, folder, "AtomicTag"):
             return
         p.tag_create.append((folder, {
             "name": name, "tagType": "AtomicTag", "valueSource": "opc", "dataType": dt,
@@ -505,13 +522,19 @@ def plan(data, tag_tree, types_tree, options=None):
     def instance_here(name, expr, type_name, comment, folder):
         wanted.add(expr)
         rec = inst.get(expr)
+        if rec is None and expr in atoms:
+            p.conflicts.append((expr, "atomic tag in Ignition, %s in PLC; not changed" % type_name))
+            return
         if rec:
             p.exists.append((expr, rec["path"]))
             if _last(rec["typeId"]) != type_name:
                 p.conflicts.append((expr, "type %s in Ignition, %s in PLC; not changed"
                                     % (rec["typeId"], type_name)))
+                return
             if sync_doc and comment and rec["documentation"] != comment:
                 p.tag_update.append((rec["path"], {"tagType": "UdtInstance", "documentation": comment}))
+            return
+        if not reserve_tag(name, expr, folder, "UdtInstance"):
             return
         p.tag_create.append((folder, {
             "name": name, "tagType": "UdtInstance", "typeId": type_name,
@@ -531,6 +554,11 @@ def plan(data, tag_tree, types_tree, options=None):
             if ek == "elem":
                 atomic_here(name, expr, ARRAY_OF[ev], comment, folder)
             else:
+                names = used.setdefault(folder, {})
+                if names.get(name, "Folder") != "Folder":
+                    p.skipped.append((expr, "array folder name already used under %s" % folder))
+                    return
+                names[name] = "Folder"
                 for i in range(lo, hi + 1):
                     place("_%d" % i, et, comment, "%s[%d]" % (expr, i), "%s/%s" % (folder, name))
         else:
@@ -545,10 +573,9 @@ def plan(data, tag_tree, types_tree, options=None):
         if not ok:
             p.skipped.append((vname, why))
             continue
-        matched = vname in atoms or vname in inst
         folder = _group_of(tn, model, groups)
-        if not matched and used.get(folder, {}).get(vname, "Folder") != "Folder":
-            p.skipped.append((vname, "name already used by another tag under %s" % folder))
+        if used.get("", {}).get(folder, "Folder") != "Folder":
+            p.skipped.append((vname, "group folder name already used: %s" % folder))
             continue
         place(vname, tn, comment, vname, folder)
 

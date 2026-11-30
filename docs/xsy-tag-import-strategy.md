@@ -1,8 +1,7 @@
 # XSY → Ignition tag import (Control Expert Classic V16.2 → Ignition 8.1)
 
-**Status (v2, 2026-10-21):** planner and gateway glue built in `tools/xsyimport/`. The planner is tested offline
-against the sample export (47 tests). The gateway glue has **not run on a gateway** yet; its `VERIFY` lines
-need checking on the dev gateway. Samples are in `samples/xsy-import/`.
+**Status:** the planner, Designer entry point, and Perspective view are in the repository. The planner and
+gateway calls are tested offline against sample exports and a mocked tag API. Live gateway verification is pending.
 
 Code: [`tools/xsyimport/`](../tools/xsyimport/README.md) (`xsyimport.py`, `gateway.py`, `test_xsyimport.py`).
 
@@ -12,7 +11,7 @@ Related: [`scripts/ddtsync.py`](../scripts/ddtsync.py) is merged on `main`. It a
 
 | # | Requirement | Met by |
 |---|---|---|
-| R1 | Script lives on the gateway and runs from the Designer | `gateway.py` (`designerRun`, gateway `handle`) |
+| R1 | Script lives on the gateway and runs from the Designer | `gateway.py` (`designerRun`, gateway `handleDesigner`) |
 | R2 | Prompts for the tag provider (one provider per project; no line folder) | §4 step 1 |
 | R3 | Lists the new UDTs and new tags before writing anything | dry run and report, §4 |
 | R4 | New UDTs go flat in the provider's `_types_` folder | §6 |
@@ -25,7 +24,7 @@ Related: [`scripts/ddtsync.py`](../scripts/ddtsync.py) is merged on `main`. It a
 ## 2. What the run does
 
 ```
-Designer                                   Gateway (xsyimport_gw.handle)
+Designer                                   Gateway (xsyimport_gw.handleDesigner)
 ────────                                   ─────────────────────────────
 tag provider (R2)
 OPC server name (R9)
@@ -34,7 +33,7 @@ sendRequest(dryRun) ────────────────────
                                             parse XSY, plan (pure, tested)
 report saved next to .XSY  ◀──────────────  report + counts (nothing written)
 confirm
-sendRequest(apply) ───────────────────────▶ create / extend / update (i, i, m)
+sendRequest(apply) ───────────────────────▶ create / extend / update (a, m, m)
                                             re-read, return what is left
 summary  ◀─────────────────────────────────
 ```
@@ -55,9 +54,9 @@ Ignition is the state. There is no state file. Running twice in a row changes no
 
 ## 4. Run flow
 
-1. **Tag provider** (R2): each project has its own provider. The Designer reads `system.tag.getProviders()` and
+1. **Tag provider** (R2): each project has its own provider. The Designer browses tag provider roots and
    asks with `system.gui.inputBox`, listing the available names. A name not in the list is refused. Every path in
-   the run is built from `[provider]`. (VERIFY: return type of `getProviders()` on 8.1.)
+   the run is built from `[provider]`.
 2. **OPC server** (R9): the OPC UA connection name, typed each run. Written into every new tag and every UDT
    instance's `OPC Server` parameter. Never guessed.
 3. **File** (R5): `system.file.openFile` in the Designer. The bytes are sent base64 in the payload. A fallback
@@ -65,8 +64,8 @@ Ignition is the state. There is no state file. Running twice in a row changes no
 4. **Dry run:** the report goes to the Designer console and is saved as
    `<name>_<provider>_<date>_report.txt` next to the file. Counts are shown in the confirm box.
 5. **Apply** (only after confirm, and only for users with the `Engineering` role): `system.tag.configure` with
-   `"i"` (never overwrite) for creates and extends, `"m"` for documentation. The gateway re-reads and reports
-   what is left.
+   `"a"` to abort on collisions for new UDTs and tags, and `"m"` to merge missing UDT members and update
+   documentation. The gateway checks that the reviewed operations still match, then applies and re-reads.
 
 ## 5. Mapping
 
@@ -191,7 +190,7 @@ Each project has its own tag provider, so there is no line folder. Paths are rel
 | Same PLC identity found more than once | **duplicate**, all paths listed, nothing changed |
 | Existing tag whose PLC identity is no longer exposed | **not in PLC**, kept and listed, never deleted |
 | Not-in-PLC tag and a new tag with the same documentation and type | **possible rename**, listed for you to act on |
-| UDT exists, members missing in it | missing members added (`"i"`) |
+| UDT exists, members missing in it | missing members added with a merge (`"m"`) |
 | UDT exists, member differs or is no longer in the PLC | reported; never changed or deleted |
 | Tag moved or renamed by hand | still found by PLC identity (instance `Tag`, or the atomic's OPC item name) |
 
@@ -204,7 +203,7 @@ listed and never changed. A rename is never applied automatically; a deletion is
 **Not done:** changing a UDT member's data type on an existing UDT, changing an instance's type, updating OPC
 bindings on existing atomic tags, and re-routing tags that were moved out of their group folder. All are reported only.
 
-## 8. Current results (dry run against the sample export, 47 offline tests)
+## 8. Sample results (dry run against the RGTCR export)
 
 | Provider state | UDTs to create | Tags to create | Found | Documentation updates | Conflicts | Skipped tags / UDTs |
 |---|---|---|---|---|---|---|
@@ -228,8 +227,8 @@ and not-in-PLC and duplicate detection now cover the whole provider.
    internal members should be exposed.
 5. **Arrays of DDTs.** Built as a folder of instances, `<group>/<name>/_i`.
 6. **Fallback folder** for runs without the Designer (`<Ignition install>/data/efc/xsy-import/<provider>/`). Not built.
-7. **Role check.** The gateway trusts the `user` field from the Designer. Confirm how the sendRequest user is
-   taken on the target gateway before relying on the `Engineering` role check.
+7. **Role check.** Perspective reads the session's Identity Provider roles. The optional Designer handler
+   uses the Gateway Message Handler's Security settings. Verify both on the target gateway if both are installed.
 8. **Performance.** Creates and updates are one `configure` call per tag, about 300 calls for a full line.
    Fine for a dev gateway; batch if it is slow on the real one.
 
@@ -238,8 +237,8 @@ and not-in-PLC and duplicate detection now cover the whole provider.
 | Step | State |
 |---|---|
 | 0 Samples under `samples/xsy-import/` | done |
-| 1 Pure planner, parse, rules, grouping, report | done, 47 offline tests |
-| 2 Gateway and Designer glue | written, **not yet run on a gateway** (`VERIFY` lines) |
+| 1 Pure planner, parse, rules, grouping, report | covered by offline tests |
+| 2 Gateway and Designer glue | mocked offline, live gateway verification pending |
 | 3 Dev gateway test: first import, move a tag, change the export, re-run | next |
 | 4 User guide | `tools/xsyimport/README.md` (short); needs the gateway results |
 | 5 Later: fallback folder, arrays, shared module with `ddtsync` | not started |

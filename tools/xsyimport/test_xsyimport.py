@@ -7,7 +7,10 @@ import copy
 import json
 import os
 import re
+import runpy
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import xsyimport as X
 
@@ -498,10 +501,96 @@ class GroupingTests(unittest.TestCase):
         self.assertIn("XV1", [v for v, _ in p.skipped])
         self.assertIn("Odd1", [j["name"] for _, j in p.tag_create])
 
+    def test_existing_folder_blocks_new_instance_at_same_path(self):
+        tags = [{"name": "Valves", "tagType": "Folder", "tags": [
+            {"name": "XV1", "tagType": "Folder", "tags": []}]}]
+        p = X.plan(GROUP_XSY, tags, [], {"opcServer": SERVER})
+        self.assertIn("XV1", dict(p.skipped))
+        self.assertNotIn("XV1", [tag["name"] for _, tag in p.tag_create])
+
+    def test_array_child_name_collision_preserves_other_indices(self):
+        tags = [{"name": "Valves", "tagType": "Folder", "tags": [
+            {"name": "XVs", "tagType": "Folder", "tags": [
+                {"name": "_1", "tagType": "AtomicTag"}]}]}]
+        p = X.plan(GROUP_XSY, tags, [], {"opcServer": SERVER})
+        self.assertIn("XVs[1]", dict(p.skipped))
+        self.assertIn(("Valves/XVs", "_2"), [(folder, tag["name"]) for folder, tag in p.tag_create])
+
+    def test_wrong_tag_kind_at_moved_path_is_a_conflict(self):
+        tags = [{"name": "ManualName", "tagType": "AtomicTag", "opcItemPath": "ns=2;s=0:XV1"}]
+        p = X.plan(GROUP_XSY, tags, [], {"opcServer": SERVER})
+        self.assertIn("XV1", dict(p.conflicts))
+        self.assertNotIn("XV1", [tag["name"] for _, tag in p.tag_create])
+
     def test_existing_folder_with_array_name_is_not_a_clash(self):
         tags = [{"name": "Valves", "tagType": "Folder", "tags": [{"name": "XVs", "tagType": "Folder", "tags": []}]}]
         p = X.plan(GROUP_XSY, tags, [], {"opcServer": SERVER})
         self.assertNotIn("XVs", [v for v, _ in p.skipped])
+
+
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        self.system = Mock()
+        with patch.dict("sys.modules", {"efc": SimpleNamespace(xsyimport=X)}):
+            self.gateway = runpy.run_path(os.path.join(HERE, "gateway.py"),
+                                          init_globals={"system": self.system})
+        self.auth = SimpleNamespace(authenticated=True,
+                                    user=SimpleNamespace(roles=["Engineering"], userName="test"))
+        self.payload = dict(provider="test", opcServer=SERVER, data=self.gateway["encode_file"](GROUP_XSY))
+        self.tree = {"[test]": {}, "[test]_types_": {}}
+
+        def browse(path):
+            if path == "":
+                paths = ["[test]"]
+            else:
+                paths = list(self.tree[path])
+            return SimpleNamespace(getResults=lambda: [{"fullPath": child} for child in paths])
+
+        self.system.tag.browse.side_effect = browse
+        self.system.tag.getConfiguration.side_effect = lambda path, recursive: [
+            node for nodes in self.tree.values() for key, node in nodes.items() if key == path]
+        self.system.tag.configure.return_value = [SimpleNamespace(isGood=lambda: True)]
+
+    def test_preview_checks_engineering_role_at_apply(self):
+        handle = self.gateway["handle"]
+        preview = handle(self.payload, self.auth)
+        self.assertTrue(preview["canApply"])
+        self.system.tag.configure.assert_not_called()
+        self.auth.user.roles = []
+        result = handle(dict(self.payload, dryRun=False, review=preview["review"], user="Engineer"), self.auth)
+        self.assertIn("Engineering", result["error"])
+        self.system.tag.configure.assert_not_called()
+
+    def test_apply_requires_same_pending_operations(self):
+        handle = self.gateway["handle"]
+        preview = handle(self.payload, self.auth)
+        self.tree["[test]"]["[test]Existing"] = {
+            "name": "Existing", "tagType": "AtomicTag", "opcItemPath": "ns=2;s=0:XV1"}
+        result = handle(dict(self.payload, dryRun=False, review=preview["review"]), self.auth)
+        self.assertIn("new dry run", result["error"])
+        self.system.tag.configure.assert_not_called()
+
+    def test_gateway_stops_before_tags_if_a_udt_write_fails(self):
+        handle = self.gateway["handle"]
+        preview = handle(self.payload, self.auth)
+        self.system.tag.configure.return_value = [SimpleNamespace(isGood=lambda: False)]
+        result = handle(dict(self.payload, dryRun=False, review=preview["review"]), self.auth)
+        self.assertTrue(result["errors"])
+        self.assertEqual(result["remaining"]["tag_create"], preview["counts"]["tag_create"])
+        self.system.tag.configure.assert_called_once()
+        self.assertEqual(self.system.tag.configure.call_args.args[0], "[test]_types_")
+
+    def test_documentation_update_at_provider_root(self):
+        p = X.Plan()
+        p.tag_update.append(("Existing", {"tagType": "AtomicTag", "documentation": "PLC comment"}))
+        self.system.tag.exists.return_value = True
+        self.assertEqual(self.gateway["_apply"](p, "[test]"), [])
+        self.system.tag.configure.assert_called_once_with(
+            "[test]", [{"name": "Existing", "tagType": "AtomicTag", "documentation": "PLC comment"}], "m")
+
+    def test_malformed_xml_returns_a_reportable_error(self):
+        self.payload["data"] = self.gateway["encode_file"](b"<broken")
+        self.assertIn("Invalid XSY XML", self.gateway["handle"](self.payload, self.auth)["error"])
 
 
 if __name__ == "__main__":

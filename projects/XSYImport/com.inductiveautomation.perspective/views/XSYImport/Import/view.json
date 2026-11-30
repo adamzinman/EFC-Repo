@@ -7,9 +7,31 @@
     "report": "",
     "counts": "",
     "canApply": false,
-    "payload": null
+    "review": null,
+    "layouts": []
   },
   "params": {},
+  "propConfig": {
+    "custom.provider": {
+      "onChange": {
+        "script": "\tc = self.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n"
+      }
+    },
+    "custom.opcServer": {
+      "onChange": {
+        "script": "\tc = self.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n"
+      }
+    },
+    "custom.fileB64": {
+      "access": "PRIVATE"
+    },
+    "custom.review": {
+      "access": "PRIVATE"
+    },
+    "custom.layouts": {
+      "access": "PRIVATE"
+    }
+  },
   "props": {
     "defaultSize": {
       "width": 900,
@@ -30,11 +52,12 @@
       "gap": "10px"
     },
     "events": {
-      "component": {
+      "system": {
         "onStartup": {
           "type": "script",
+          "scope": "G",
           "config": {
-            "script": "from efc import xsyimport_gw as g\nrows = g._provider_names(system.tag.getProviders())   # VERIFY: return type on 8.1\nself.view.custom.providers = [{\"label\": n, \"value\": n} for n in rows]\nself.view.custom.report = \"Pick a provider, the OPC server name and a .XSY file, then Dry run.\"\nself.view.custom.canApply = False\n"
+            "script": "\tfrom efc import xsyimport_gw as g\n\tself.view.custom.providers = [{\"label\": n, \"value\": n} for n in g.provider_names()]\n\tself.view.custom.report = \"Choose a provider and OPC server, upload the XSY, then click Dry run.\"\n"
           }
         }
       }
@@ -45,12 +68,6 @@
         "version": 0,
         "meta": {
           "name": "Title"
-        },
-        "position": {
-          "x": 0,
-          "y": 0,
-          "width": 0,
-          "height": 0
         },
         "props": {
           "text": "XSY tag import",
@@ -82,7 +99,8 @@
             "binding": {
               "type": "property",
               "config": {
-                "path": "view.custom.provider"
+                "path": "view.custom.provider",
+                "bidirectional": true
               }
             }
           }
@@ -98,31 +116,106 @@
           "placeholder": "OPC server name for this project"
         },
         "propConfig": {
-          "props.value": {
+          "props.text": {
             "binding": {
               "type": "property",
               "config": {
-                "path": "view.custom.opcServer"
+                "path": "view.custom.opcServer",
+                "bidirectional": true
               }
             }
           }
         }
       },
       {
-        "type": "ia.input.file-upload",
+        "type": "ia.display.label",
+        "version": 0,
+        "meta": {
+          "name": "XsyLabel"
+        },
+        "props": {
+          "text": "Control Expert XSY export",
+          "style": {}
+        }
+      },
+      {
+        "type": "ia.input.fileupload",
         "version": 0,
         "meta": {
           "name": "XsyFile"
         },
+        "position": {
+          "basis": "80px",
+          "shrink": 0
+        },
         "props": {
-          "accept": ".xsy,.XSY"
+          "supportedFileTypes": [
+            "xsy"
+          ],
+          "maxUploads": 1
         },
         "events": {
           "component": {
-            "onFileUploaded": {
+            "onFileReceived": {
               "type": "script",
+              "scope": "G",
               "config": {
-                "script": "# VERIFY: name of the FileUpload event and where the uploaded bytes arrive on 8.1\nimport base64\nself.view.custom.fileB64 = base64.b64encode(event.file.read()) if hasattr(event, \"file\") else None\n"
+                "script": "\tc = self.view.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n\tfrom efc import xsyimport_gw as g\n\tc.fileB64 = None\n\tif event.file.name.lower().endswith(\".xsy\"):\n\t    c.fileB64 = g.encode_file(event.file.getBytes())\n\telse:\n\t    c.report = \"Choose an XSY variables export.\"\n"
+              }
+            },
+            "onUploadsCleared": {
+              "type": "script",
+              "scope": "G",
+              "config": {
+                "script": "\tc = self.view.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n\tc.fileB64 = None\n"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "version": 0,
+        "meta": {
+          "name": "LayoutsLabel"
+        },
+        "props": {
+          "text": "Additional type layouts (optional)",
+          "style": {}
+        }
+      },
+      {
+        "type": "ia.input.fileupload",
+        "version": 0,
+        "meta": {
+          "name": "Layouts"
+        },
+        "position": {
+          "basis": "80px",
+          "shrink": 0
+        },
+        "props": {
+          "supportedFileTypes": [
+            "xdd",
+            "xdb",
+            "xsy"
+          ],
+          "maxUploads": 1
+        },
+        "events": {
+          "component": {
+            "onFileReceived": {
+              "type": "script",
+              "scope": "G",
+              "config": {
+                "script": "\tc = self.view.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n\tfrom efc import xsyimport_gw as g\n\tif event.file.name.lower().endswith((\".xdd\", \".xdb\", \".xsy\")):\n\t    c.layouts = list(c.layouts) + [g.encode_file(event.file.getBytes())]\n\telse:\n\t    c.report = \"Choose an XDD, XDB, or XSY layout file.\"\n"
+              }
+            },
+            "onUploadsCleared": {
+              "type": "script",
+              "scope": "G",
+              "config": {
+                "script": "\tc = self.view.custom\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tc.report = \"Run a dry run to review the current inputs.\"\n\tc.layouts = []\n"
               }
             }
           }
@@ -146,20 +239,19 @@
               "name": "DryRun"
             },
             "position": {
-              "x": 0,
-              "y": 0,
-              "width": 0,
-              "height": 0
+              "basis": "110px"
             },
             "props": {
-              "text": "Dry run"
+              "text": "Dry run",
+              "enabled": true
             },
             "events": {
               "component": {
                 "onActionPerformed": {
                   "type": "script",
+                  "scope": "G",
                   "config": {
-                    "script": "from efc import xsyimport_gw as g\nc = self.view.custom\nif not c.provider or not c.opcServer or not c.fileB64:\n    c.report = \"Provider, OPC server name and an XSY file are all required.\"\n    c.canApply = False\nelse:\n    payload = {\"provider\": c.provider, \"opcServer\": c.opcServer, \"data\": c.fileB64,\n               \"dryRun\": True, \"user\": session.props.auth.user.userName,   # VERIFY: userName property\n               \"layouts\": []}\n    res = g.handle(payload)\n    if \"error\" in res:\n        c.report = res[\"error\"]\n        c.canApply = False\n    else:\n        c.report = res[\"report\"]\n        c.counts = \"%d UDT, %d tags, %d conflicts, %d skipped\" % (\n            res[\"counts\"][\"udt_create\"], res[\"counts\"][\"tag_create\"],\n            res[\"counts\"][\"conflicts\"], res[\"counts\"][\"skipped\"])\n        c.payload = payload\n        c.canApply = True\n"
+                    "script": "\tfrom efc import xsyimport_gw as g\n\tc = self.view.custom\n\tpayload = {\"provider\": c.provider, \"opcServer\": c.opcServer, \"data\": c.fileB64,\n\t           \"layouts\": [data for data in c.layouts]}\n\tc.canApply = False\n\tc.review = None\n\tc.counts = \"\"\n\tres = g.handle(payload, self.session.props.auth)\n\tif \"error\" in res:\n\t    c.report = res[\"error\"]\n\telse:\n\t    c.report = res[\"report\"]\n\t    counts = res[\"counts\"]\n\t    c.counts = \"%d new UDTs, %d UDTs to extend, %d new tags, %d documentation updates\" % (\n\t        counts[\"udt_create\"], counts[\"udt_extend\"], counts[\"tag_create\"], counts[\"tag_update\"])\n\t    c.review = res[\"review\"]\n\t    c.canApply = res[\"canApply\"]\n"
                   }
                 }
               }
@@ -172,20 +264,19 @@
               "name": "Apply"
             },
             "position": {
-              "x": 0,
-              "y": 0,
-              "width": 0,
-              "height": 0
+              "basis": "110px"
             },
             "props": {
-              "text": "Apply"
+              "text": "Apply",
+              "enabled": false
             },
             "events": {
               "component": {
                 "onActionPerformed": {
                   "type": "script",
+                  "scope": "G",
                   "config": {
-                    "script": "from efc import xsyimport_gw as g\nc = self.view.custom\nif not c.canApply or not c.payload:\n    c.report = \"Run a dry run first.\"\nelse:\n    payload = dict(c.payload)\n    payload[\"dryRun\"] = False\n    res = g.handle(payload)\n    if \"error\" in res:\n        c.report = res[\"error\"]\n    else:\n        errs = res.get(\"errors\", [])\n        c.report = res[\"report\"] + \"\\n\\nApplied. Errors: %d. Left after re-read: %s\" % (len(errs), res.get(\"remaining\"))\n        if errs:\n            c.report += \"\\n\" + \"\\n\".join(errs[:50])\n    c.canApply = False\n    c.payload = None\n"
+                    "script": "\tfrom efc import xsyimport_gw as g\n\tc = self.view.custom\n\tpayload = {\"provider\": c.provider, \"opcServer\": c.opcServer, \"data\": c.fileB64,\n\t           \"layouts\": [data for data in c.layouts]}\n\tif not c.canApply or not c.review:\n\t    c.report = \"Run a dry run first.\"\n\telse:\n\t    payload[\"review\"] = c.review\n\t    payload[\"dryRun\"] = False\n\t    c.canApply = False\n\t    c.review = None\n\t    res = g.handle(payload, self.session.props.auth)\n\t    if \"error\" in res:\n\t        c.report = res[\"error\"]\n\t    else:\n\t        errors = res[\"errors\"]\n\t        pending = res[\"remaining\"]\n\t        summary = \"Remaining: %d new UDTs, %d UDTs to extend, %d new tags, %d documentation updates.\" % (\n\t            pending[\"udt_create\"], pending[\"udt_extend\"], pending[\"tag_create\"], pending[\"tag_update\"])\n\t        status = \"Import stopped: \" + errors[0] if errors else \"Import applied.\"\n\t        c.report = status + \"\\n\" + summary + \"\\n\\n\" + res[\"report\"]\n"
                   }
                 }
               }
@@ -228,6 +319,10 @@
         "version": 0,
         "meta": {
           "name": "Report"
+        },
+        "position": {
+          "basis": "220px",
+          "grow": 1
         },
         "props": {
           "readOnly": true,

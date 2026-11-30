@@ -3,11 +3,10 @@
 
     python3 tools/xsyimport/build_view.py
 
-The view calls efc.xsyimport_gw.handle(payload) on the gateway. The planner and apply code
+The view calls efc.xsyimport_gw.handle(payload, auth) on the gateway. The planner and apply code
 live in the gateway scripting project (see tools/xsyimport/README.md); this project only holds the view.
 
-UNTESTED ON A GATEWAY. Component type names and event keys follow the 8.1 Perspective JSON
-shape, but each one is marked VERIFY below and must be checked against an export from a dev gateway.
+The generated project still needs a smoke test on an Ignition 8.1 development gateway.
 """
 import json
 import os
@@ -19,127 +18,153 @@ VIEW_DIR = os.path.join(ROOT, "com.inductiveautomation.perspective", "views", "X
 # ---- event scripts (run on the gateway, per session) -------------------------------------
 
 STARTUP = '''from efc import xsyimport_gw as g
-rows = g._provider_names(system.tag.getProviders())   # VERIFY: return type on 8.1
-self.view.custom.providers = [{"label": n, "value": n} for n in rows]
-self.view.custom.report = "Pick a provider, the OPC server name and a .XSY file, then Dry run."
-self.view.custom.canApply = False
+self.view.custom.providers = [{"label": n, "value": n} for n in g.provider_names()]
+self.view.custom.report = "Choose a provider and OPC server, upload the XSY, then click Dry run."
 '''
 
-DRY_RUN = '''from efc import xsyimport_gw as g
+INPUTS = '''from efc import xsyimport_gw as g
 c = self.view.custom
-if not c.provider or not c.opcServer or not c.fileB64:
-    c.report = "Provider, OPC server name and an XSY file are all required."
-    c.canApply = False
+payload = {"provider": c.provider, "opcServer": c.opcServer, "data": c.fileB64,
+           "layouts": [data for data in c.layouts]}
+'''
+
+DRY_RUN = INPUTS + '''c.canApply = False
+c.review = None
+c.counts = ""
+res = g.handle(payload, self.session.props.auth)
+if "error" in res:
+    c.report = res["error"]
 else:
-    payload = {"provider": c.provider, "opcServer": c.opcServer, "data": c.fileB64,
-               "dryRun": True, "user": session.props.auth.user.userName,   # VERIFY: userName property
-               "layouts": []}
-    res = g.handle(payload)
-    if "error" in res:
-        c.report = res["error"]
-        c.canApply = False
-    else:
-        c.report = res["report"]
-        c.counts = "%d UDT, %d tags, %d conflicts, %d skipped" % (
-            res["counts"]["udt_create"], res["counts"]["tag_create"],
-            res["counts"]["conflicts"], res["counts"]["skipped"])
-        c.payload = payload
-        c.canApply = True
+    c.report = res["report"]
+    counts = res["counts"]
+    c.counts = "%d new UDTs, %d UDTs to extend, %d new tags, %d documentation updates" % (
+        counts["udt_create"], counts["udt_extend"], counts["tag_create"], counts["tag_update"])
+    c.review = res["review"]
+    c.canApply = res["canApply"]
 '''
 
-APPLY = '''from efc import xsyimport_gw as g
-c = self.view.custom
-if not c.canApply or not c.payload:
+APPLY = INPUTS + '''if not c.canApply or not c.review:
     c.report = "Run a dry run first."
 else:
-    payload = dict(c.payload)
+    payload["review"] = c.review
     payload["dryRun"] = False
-    res = g.handle(payload)
+    c.canApply = False
+    c.review = None
+    res = g.handle(payload, self.session.props.auth)
     if "error" in res:
         c.report = res["error"]
     else:
-        errs = res.get("errors", [])
-        c.report = res["report"] + "\\n\\nApplied. Errors: %d. Left after re-read: %s" % (len(errs), res.get("remaining"))
-        if errs:
-            c.report += "\\n" + "\\n".join(errs[:50])
-    c.canApply = False
-    c.payload = None
+        errors = res["errors"]
+        pending = res["remaining"]
+        summary = "Remaining: %d new UDTs, %d UDTs to extend, %d new tags, %d documentation updates." % (
+            pending["udt_create"], pending["udt_extend"], pending["tag_create"], pending["tag_update"])
+        status = "Import stopped: " + errors[0] if errors else "Import applied."
+        c.report = status + "\\n" + summary + "\\n\\n" + res["report"]
 '''
 
-ON_FILE = '''# VERIFY: name of the FileUpload event and where the uploaded bytes arrive on 8.1
-import base64
-self.view.custom.fileB64 = base64.b64encode(event.file.read()) if hasattr(event, "file") else None
+INVALIDATE = '''c = self.view.custom
+c.canApply = False
+c.review = None
+c.counts = ""
+c.report = "Run a dry run to review the current inputs."
+'''
+
+ON_FILE = INVALIDATE + '''from efc import xsyimport_gw as g
+c.fileB64 = None
+if event.file.name.lower().endswith(".xsy"):
+    c.fileB64 = g.encode_file(event.file.getBytes())
+else:
+    c.report = "Choose an XSY variables export."
+'''
+
+ON_LAYOUT = INVALIDATE + '''from efc import xsyimport_gw as g
+if event.file.name.lower().endswith((".xdd", ".xdb", ".xsy")):
+    c.layouts = list(c.layouts) + [g.encode_file(event.file.getBytes())]
+else:
+    c.report = "Choose an XDD, XDB, or XSY layout file."
 '''
 
 
 def _script_event(code):
-    return {"type": "script", "config": {"script": code}}
+    return {"type": "script", "scope": "G",
+            "config": {"script": "".join("\t" + line if line.strip() else line for line in code.splitlines(True))}}
 
 
-def _label(name, text_expr, x, y, w, h, style=None):
-    comp = {"type": "ia.display.label", "version": 0, "meta": {"name": name},
-            "position": {"x": x, "y": y, "width": w, "height": h},
-            "props": {"text": "", "style": style or {}}}
-    if text_expr:
-        comp["propConfig"] = {"props.text": {"binding": {"type": "property", "config": {"path": text_expr}}}}
-    return comp
+def _label(name, text, style=None):
+    return {"type": "ia.display.label", "version": 0, "meta": {"name": name},
+            "props": {"text": text, "style": style or {}}}
 
 
-def _button(name, text, enabled_expr, script, x, y, w, h):
+def _button(name, text, script, enabled_expr=None):
     comp = {"type": "ia.input.button", "version": 0, "meta": {"name": name},
-            "position": {"x": x, "y": y, "width": w, "height": h},
-            "props": {"text": text},
+            "position": {"basis": "110px"},
+            "props": {"text": text, "enabled": enabled_expr is None},
             "events": {"component": {"onActionPerformed": _script_event(script)}}}
     if enabled_expr:
         comp["propConfig"] = {"props.enabled": {"binding": {"type": "property", "config": {"path": enabled_expr}}}}
     return comp
 
 
+def _upload(name, extensions, on_file, clear):
+    return {"type": "ia.input.fileupload", "version": 0, "meta": {"name": name},
+            "position": {"basis": "80px", "shrink": 0},
+            "props": {"supportedFileTypes": extensions, "maxUploads": 1},
+            "events": {"component": {
+                "onFileReceived": _script_event(on_file),
+                "onUploadsCleared": _script_event(INVALIDATE + clear + "\n")}}}
+
+
 def build():
     view = {
         "custom": {"providers": [], "provider": None, "opcServer": "", "fileB64": None,
-                   "report": "", "counts": "", "canApply": False, "payload": None},
+                   "report": "", "counts": "", "canApply": False, "review": None, "layouts": []},
         "params": {},
+        "propConfig": {
+            **{"custom." + name: {"onChange": {"script": _script_event(INVALIDATE.replace("self.view.custom", "self.custom"))["config"]["script"]}}
+               for name in ("provider", "opcServer")},
+            **{"custom." + name: {"access": "PRIVATE"}
+               for name in ("fileB64", "review", "layouts")},
+        },
         "props": {"defaultSize": {"width": 900, "height": 700}, "style": {"padding": "16px"}},
         "root": {
             "type": "ia.container.flex",
             "version": 0,
             "meta": {"name": "root"},
             "props": {"direction": "column", "gap": "10px"},
-            "events": {"component": {"onStartup": _script_event(STARTUP)}},
+            "events": {"system": {"onStartup": _script_event(STARTUP)}},
             "children": [
-                _label("Title", None, 0, 0, 0, 0, {"fontSize": "20px", "fontWeight": "bold"}),
+                _label("Title", "XSY tag import", {"fontSize": "20px", "fontWeight": "bold"}),
                 {"type": "ia.input.dropdown", "version": 0, "meta": {"name": "Provider"},
                  "props": {"placeholder": "Tag provider"},
                  "propConfig": {"props.options": {"binding": {"type": "property",
                                                               "config": {"path": "view.custom.providers"}}},
                                 "props.value": {"binding": {"type": "property",
-                                                            "config": {"path": "view.custom.provider"}}}}},
+                                                            "config": {"path": "view.custom.provider", "bidirectional": True}}}}},
                 {"type": "ia.input.text-field", "version": 0, "meta": {"name": "OPC"},
                  "props": {"placeholder": "OPC server name for this project"},
-                 "propConfig": {"props.value": {"binding": {"type": "property",
-                                                            "config": {"path": "view.custom.opcServer"}}}}},
-                {"type": "ia.input.file-upload", "version": 0, "meta": {"name": "XsyFile"},   # VERIFY type name
-                 "props": {"accept": ".xsy,.XSY"},
-                 "events": {"component": {"onFileUploaded": _script_event(ON_FILE)}}},          # VERIFY event name
+                 "propConfig": {"props.text": {"binding": {"type": "property",
+                                                           "config": {"path": "view.custom.opcServer", "bidirectional": True}}}}},
+                _label("XsyLabel", "Control Expert XSY export"),
+                _upload("XsyFile", ["xsy"], ON_FILE, "c.fileB64 = None"),
+                _label("LayoutsLabel", "Additional type layouts (optional)"),
+                _upload("Layouts", ["xdd", "xdb", "xsy"], ON_LAYOUT, "c.layouts = []"),
                 {"type": "ia.container.flex", "version": 0, "meta": {"name": "Actions"},
                  "props": {"direction": "row", "gap": "10px"},
                  "children": [
-                     _button("DryRun", "Dry run", None, DRY_RUN, 0, 0, 0, 0),
-                     _button("Apply", "Apply", "view.custom.canApply", APPLY, 0, 0, 0, 0)]},
+                     _button("DryRun", "Dry run", DRY_RUN),
+                     _button("Apply", "Apply", APPLY, "view.custom.canApply")]},
                 {"type": "ia.display.label", "version": 0, "meta": {"name": "Counts"},
                  "propConfig": {"props.text": {"binding": {"type": "property",
                                                            "config": {"path": "view.custom.counts"}}}},
                  "props": {"text": ""}},
                 {"type": "ia.input.text-area", "version": 0, "meta": {"name": "Report"},
+                 "position": {"basis": "220px", "grow": 1},
                  "props": {"readOnly": True, "style": {"fontFamily": "monospace"}},
                  "propConfig": {"props.text": {"binding": {"type": "property",
                                                            "config": {"path": "view.custom.report"}}}}},
             ],
         },
     }
-    # the title text is set in the view so it renders without a binding
-    view["root"]["children"][0]["props"]["text"] = "XSY tag import"
     return view
 
 
@@ -158,7 +183,7 @@ def write():
         json.dump({"title": "XSYImport",
                    "description": "Import Control Expert XSY HMI variables into the project's tag provider. "
                                   "Needs the EFC_Tools gateway scripts (see tools/xsyimport/README.md).",
-                   "parent": "", "enabled": True, "inheritable": False}, f, indent=2)
+                   "parent": "EFC_Tools", "enabled": True, "inheritable": False}, f, indent=2)
         f.write("\n")
 
 
