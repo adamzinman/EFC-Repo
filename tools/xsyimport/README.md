@@ -44,14 +44,14 @@ python tools/xsyimport/xsy_to_ignition_json.py input.XSY --method modbus --opc-s
 
 The converter writes tag JSON, the text report, and a filterable `.modbus-map.xlsx` workbook.
 The workbook shows the XSY address, PLC offset or range, exact OPC item path, mapping status,
-and review notes. It includes addressed variables outside the HMI filter for review.
+and review notes. It lists all addressed variables, including those the converter skips.
 An overlap is flagged for each affected tag in the workbook. Check these addresses and the
 device word order against known PLC values before using the generated tags.
 
-Modbus mode uses explicitly located HMI variables. It supports `%M` coils, `%MW` holding
+Modbus mode selects variables with an assigned address regardless of the HMI checkbox. It supports `%M` coils, `%MW` holding
 registers and register bits, and `%MD`/`%MF` double-word locations. It expands supported
-one-dimensional elementary arrays into indexed tags. Unlocated symbols, DDTs without a
-verified member map, and unsupported address or type combinations are listed with skip reasons.
+one-dimensional elementary arrays into indexed tags. DDTs without a verified member map and unsupported address or type combinations
+are listed with skip reasons. Variables without an address are counted in the report.
 Use OPC mode for symbolic access and UDT generation.
 
 ## Perspective workflow

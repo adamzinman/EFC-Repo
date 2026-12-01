@@ -128,7 +128,13 @@ class ModbusTests(unittest.TestCase):
           <variables name="Overflow" typeName="REAL" topologicalAddress="%MF65535">
             <attribute name="IsVariableHMI" value="-1"/>
           </variables>
-          <variables name="Excluded" typeName="INT" topologicalAddress="%MW0"/>
+          <variables name="MissingHMIFlag" typeName="INT" topologicalAddress="%MW0"/>
+          <variables name="UncheckedHMI" typeName="INT" topologicalAddress="%MW1">
+            <attribute name="IsVariableHMI" value="0"/>
+          </variables>
+          <variables name="NoAddress" typeName="INT" topologicalAddress=" ">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
         </dataBlock></VariablesExchangeFile>"""
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "sample.xsy"
@@ -140,21 +146,25 @@ class ModbusTests(unittest.TestCase):
                 self.assertIsNone(archive.testzip())
                 sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
             zero = Path(directory) / "zero.json"
+            source.write_bytes(raw.replace(b"IsVariableHMI", b"OtherAttribute"))
             convert(source, zero, SERVER, method="modbus", device="PLC", first_address=0)
             zero_config = json.loads(zero.read_text(encoding="utf-8"))
 
-        self.assertEqual(counts["tag_create"], 4)
+        self.assertEqual(counts["tag_create"], 6)
+        self.assertEqual(counts["variables_addressed"], 7)
         self.assertEqual(counts["skipped"], 2)
         self.assertEqual(counts["variables_excluded"], 1)
         paths = {"Other/Coil": "[PLC]3.C1", "Other/Values/_2": "[PLC]3.HRF11",
-                 "Other/Values/_3": "[PLC]3.HRF13", "Other/Bit": "[PLC]3.HR12.15"}
+                 "Other/Values/_3": "[PLC]3.HRF13", "Other/Bit": "[PLC]3.HR12.15",
+                 "Other/MissingHMIFlag": "[PLC]3.HR1", "Other/UncheckedHMI": "[PLC]3.HR2"}
         cells = set(sheet.itertext())
         for path, address in paths.items():
             self.assertEqual(_find_by_path(config["tags"], path)["opcItemPath"], address)
             self.assertIn(address, cells)
         self.assertEqual(_find_by_path(zero_config["tags"], "Other/Coil")["opcItemPath"], "[PLC]C0")
         self.assertIn("Overlap", cells)
-        self.assertIn("Excluded", cells)
+        self.assertNotIn("Excluded", cells)
+        self.assertNotIn("NoAddress", cells)
         self.assertIn("Skipped", cells)
         self.assertIn("=1+1", cells)
         self.assertFalse(any(cell.tag.endswith("}f") for cell in sheet.iter()))

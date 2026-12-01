@@ -73,6 +73,9 @@ def convert(source, output, opc_server, prefix=planner.DEFAULT_PREFIX, overwrite
             ("Ignition Modbus device", device.strip()),
             ("Unit ID", unit_id if unit_id is not None else "Driver default"),
             ("Ignition address for PLC offset 0", first_address),
+            ("Variable selection", "All variables with an assigned address"),
+            ("Addressed XSY variables", plan.variables_addressed),
+            ("Unaddressed XSY variables", plan.variables_total - plan.variables_addressed),
             ("Review", "Verify address base and word order on the configured device."),
         ]
     elif method == "opc":
@@ -102,6 +105,10 @@ def convert(source, output, opc_server, prefix=planner.DEFAULT_PREFIX, overwrite
 
 
 def summary(counts):
+    if "variables_addressed" in counts:
+        return ("%d Modbus tags, %d addressed variables skipped, "
+                "%d variables without an address." %
+                (counts["tag_create"], counts["skipped"], counts["variables_excluded"]))
     return ("%d UDT definitions, %d tags and instances, %d HMI variables skipped, "
             "%d variables excluded by the HMI filter." %
             (counts["udt_create"], counts["tag_create"], counts["skipped"],

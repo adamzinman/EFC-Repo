@@ -18,8 +18,6 @@ HEADERS = ("XSY variable", "PLC type", "XSY address", "Status", "Ignition tag pa
 
 def _points(name, plc_type, address):
     """Return names and address descriptors, using PLC offsets before driver adjustment."""
-    if not address:
-        raise ValueError("No topologicalAddress in the XSY.")
     location = ADDRESS.fullmatch(address)
     if not location:
         raise ValueError("Unsupported address. Expected %M, %MW, %MW.bit, %MD or %MF.")
@@ -69,22 +67,18 @@ def plan(data, opc_server, device, unit_id=None, first_address=1):
     if first_address not in (0, 1):
         raise planner.ImportRefused("The Ignition address for PLC offset zero must be 0 or 1.")
 
-    model = planner.parse(data)
+    model = planner.parse(data, require_hmi_attributes=False)
     result = planner.Plan()
     result.variables_total = model.total
     result.variables_hmi = len(model.hmi)
+    result.variables_addressed = len(model.locations)
     rows = []
     occupied = {}
     prefix = "[%s]" % device
     if unit_id is not None:
         prefix += "%d." % unit_id
 
-    for name, plc_type, comment, address, hmi in model.locations:
-        if not hmi:
-            if address:
-                rows.append([name, plc_type, address, "Excluded", "", "", None, None, None,
-                             "", "", "HMI flag is not -1.", comment])
-            continue
+    for name, plc_type, comment, address in model.locations:
         try:
             if not planner.NAME_RE.fullmatch(name or ""):
                 raise ValueError("Variable name is not supported by the tag exporter.")

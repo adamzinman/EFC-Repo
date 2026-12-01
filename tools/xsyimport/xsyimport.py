@@ -99,7 +99,7 @@ class Model(object):
         self.ddts = {}      # DDT name -> [(member, typeName, comment)]
         self.fbs = {}       # FB type name -> [(member, typeName, comment)] (inputs, outputs, public)
         self.hmi = []       # [(variable, typeName, comment)] for HMI-flagged top-level variables
-        self.locations = []  # (name, type, comment, topologicalAddress, HMI enabled)
+        self.locations = []  # (name, type, comment, topologicalAddress) for located variables
         self.total = 0
         self.flagged = 0    # variables that carry the HMI attribute at all, any value
         self.from_layout = set()   # type names defined only by a layout file
@@ -127,8 +127,8 @@ def _definitions(root, model):
         model.fbs[f.get("nameOfFBType")] = mem
 
 
-def parse(data):
-    """Parse the export: type definitions plus the HMI-flagged variables. Refuses an export with no HMI flags."""
+def parse(data, require_hmi_attributes=True):
+    """Parse type definitions, HMI-flagged variables and explicitly located variables."""
     root = ET.fromstring(data)
     if root.tag != "VariablesExchangeFile":
         raise ImportRefused("not a Control Expert variables export (root is %s)" % root.tag)
@@ -142,10 +142,12 @@ def parse(data):
             m.flagged += 1
         hmi = any(a.get("value") == "-1" for a in attrs)
         name, plc_type, comment = v.get("name"), (v.get("typeName") or "").strip(), _comment(v)
-        m.locations.append((name, plc_type, comment, (v.get("topologicalAddress") or "").strip(), hmi))
+        address = (v.get("topologicalAddress") or "").strip()
+        if address:
+            m.locations.append((name, plc_type, comment, address))
         if hmi:
             m.hmi.append((name, plc_type, comment))
-    if m.total and m.flagged == 0:
+    if require_hmi_attributes and m.total and m.flagged == 0:
         raise ImportRefused("export has no %s attributes; re-export with attributes included. "
                             "Refusing to import every variable." % HMI_ATTR)
     return m
@@ -401,6 +403,7 @@ class Plan(object):
         self.tag_update = []    # retained for callers; existing tags are never updated
         self.variables_total = 0
         self.variables_hmi = 0
+        self.variables_addressed = None
         self.exists = []        # (variable or element, path): already in Ignition, nothing to do
         self.conflicts = []     # (variable, message): reported, not changed
         self.duplicates = []    # (PLC identity, [paths]): reported, not changed
@@ -410,7 +413,7 @@ class Plan(object):
         self.library = []       # (type, message): export layout differs from EFCLib v1; EFCLib used
 
     def counts(self):
-        return {"udt_create": len(self.udt_create), "udt_extend": len(self.udt_extend),
+        counts = {"udt_create": len(self.udt_create), "udt_extend": len(self.udt_extend),
                 "udt_stale": len(self.udt_stale), "udt_diff": len(self.udt_diff),
                 "udt_skipped": len(self.udt_skipped), "tag_create": len(self.tag_create),
                 "tag_update": len(self.tag_update), "exists": len(self.exists),
@@ -419,6 +422,10 @@ class Plan(object):
                 "library_diffs": len(self.library), "skipped": len(self.skipped),
                 "variables_total": self.variables_total, "variables_hmi": self.variables_hmi,
                 "variables_excluded": self.variables_total - self.variables_hmi}
+        if self.variables_addressed is not None:
+            counts["variables_addressed"] = self.variables_addressed
+            counts["variables_excluded"] = self.variables_total - self.variables_addressed
+        return counts
 
     def is_noop(self):
         return not (self.udt_create or self.udt_extend or self.tag_create or self.tag_update)
@@ -629,8 +636,12 @@ def plan(data, tag_tree, types_tree, options=None):
 
 def report_text(p, header):
     lines = list(header)
-    lines.append('XSY variables: %d total, %d HMI-enabled, %d excluded by the HMI filter.' %
-                 (p.variables_total, p.variables_hmi, p.variables_total - p.variables_hmi))
+    if p.variables_addressed is None:
+        lines.append("XSY variables: %d total, %d HMI-enabled, %d excluded by the HMI filter." %
+                     (p.variables_total, p.variables_hmi, p.variables_total - p.variables_hmi))
+    else:
+        lines.append("XSY variables: %d total, %d with assigned addresses, %d without addresses." %
+                     (p.variables_total, p.variables_addressed, p.variables_total - p.variables_addressed))
 
     def section(title, items, fmt):
         lines.append("")

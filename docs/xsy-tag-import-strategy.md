@@ -28,6 +28,7 @@ New tags use the planner's [group rules](../tools/xsyimport/xsyimport.py), such 
 
 Select OPC or Modbus in the file-picker app or via `--method`. Modbus mode uses the
 Control Expert `topologicalAddress` attribute and the configured Ignition Modbus device.
+Every variable with an assigned address is eligible regardless of its HMI flag.
 It emits scalar OPC tags using Ignition Modbus driver item paths. One-dimensional located
 arrays use indexed tags with type-dependent address strides. The workbook records the source
 address, PLC offsets, the generated item path and any skips or overlaps from the same conversion.
