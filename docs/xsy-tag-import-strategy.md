@@ -24,6 +24,21 @@ tests on 8.3 before deploying the upgraded workflow.
 New tags use the planner's [group rules](../tools/xsyimport/xsyimport.py), such as `Valves`,
 `Stations`, and `Other`. There is one target tag provider per project.
 
+## Standalone Modbus mode
+
+Select OPC or Modbus in the file-picker app or via `--method`. Modbus mode uses the
+Control Expert `topologicalAddress` attribute and the configured Ignition Modbus device.
+It emits scalar OPC tags using Ignition Modbus driver item paths. One-dimensional located
+arrays use indexed tags with type-dependent address strides. The workbook records the source
+address, PLC offsets, the generated item path and any skips or overlaps from the same conversion.
+DDT member offsets require an independently verified layout. The converter leaves those
+variables in the review workbook and skips them in Modbus JSON.
+
+For dev acceptance, read a known coil, 16-bit register, two-register REAL, and register bit
+from a disposable provider. Compare them with Control Expert and verify the configured
+address base, unit ID, and word order against the workbook. Confirm mask-write support before
+using register-bit writes.
+
 ## Collisions and reruns
 
 - **Standalone JSON.** Import at the target provider root using **Ignore**. The file is planned

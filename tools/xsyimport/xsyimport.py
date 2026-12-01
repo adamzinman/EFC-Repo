@@ -99,6 +99,7 @@ class Model(object):
         self.ddts = {}      # DDT name -> [(member, typeName, comment)]
         self.fbs = {}       # FB type name -> [(member, typeName, comment)] (inputs, outputs, public)
         self.hmi = []       # [(variable, typeName, comment)] for HMI-flagged top-level variables
+        self.locations = []  # (name, type, comment, topologicalAddress, HMI enabled)
         self.total = 0
         self.flagged = 0    # variables that carry the HMI attribute at all, any value
         self.from_layout = set()   # type names defined only by a layout file
@@ -139,8 +140,11 @@ def parse(data):
         attrs = [a for a in v.findall("attribute") if a.get("name") == HMI_ATTR]
         if attrs:
             m.flagged += 1
-        if any(a.get("value") == "-1" for a in attrs):
-            m.hmi.append((v.get("name"), (v.get("typeName") or "").strip(), _comment(v)))
+        hmi = any(a.get("value") == "-1" for a in attrs)
+        name, plc_type, comment = v.get("name"), (v.get("typeName") or "").strip(), _comment(v)
+        m.locations.append((name, plc_type, comment, (v.get("topologicalAddress") or "").strip(), hmi))
+        if hmi:
+            m.hmi.append((name, plc_type, comment))
     if m.total and m.flagged == 0:
         raise ImportRefused("export has no %s attributes; re-export with attributes included. "
                             "Refusing to import every variable." % HMI_ATTR)

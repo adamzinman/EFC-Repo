@@ -10,9 +10,11 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import xsyimport as X
-from xsy_to_ignition_json import convert, report_path
+from xsy_to_ignition_json import convert, map_path, report_path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES = os.path.join(HERE, "..", "..", "samples", "xsy-import")
@@ -106,6 +108,56 @@ class StandaloneTests(unittest.TestCase):
         atomic = next(tag for tag in other if tag["tagType"] == "AtomicTag")
         self.assertEqual(atomic["opcItemPath"], prefix + atomic["name"])
         self.assertNotIn("value", atomic)
+
+
+class ModbusTests(unittest.TestCase):
+    def test_modbus_json_and_review_use_the_same_addresses(self):
+        raw = b"""<VariablesExchangeFile><dataBlock>
+          <variables name="Coil" typeName="EBOOL" topologicalAddress="%M0">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Values" typeName="ARRAY[2..3] OF REAL" topologicalAddress="%MF10">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Bit" typeName="BOOL" topologicalAddress="%MW11.15">
+            <comment>=1+1</comment><attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="DDT" typeName="T_Custom" topologicalAddress="%MW90">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Overflow" typeName="REAL" topologicalAddress="%MF65535">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Excluded" typeName="INT" topologicalAddress="%MW0"/>
+        </dataBlock></VariablesExchangeFile>"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sample.xsy"
+            source.write_bytes(raw)
+            output = Path(directory) / "tags.json"
+            counts = convert(source, output, SERVER, method="modbus", device="PLC", unit_id=3)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            with ZipFile(map_path(output)) as archive:
+                self.assertIsNone(archive.testzip())
+                sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+            zero = Path(directory) / "zero.json"
+            convert(source, zero, SERVER, method="modbus", device="PLC", first_address=0)
+            zero_config = json.loads(zero.read_text(encoding="utf-8"))
+
+        self.assertEqual(counts["tag_create"], 4)
+        self.assertEqual(counts["skipped"], 2)
+        self.assertEqual(counts["variables_excluded"], 1)
+        paths = {"Other/Coil": "[PLC]3.C1", "Other/Values/_2": "[PLC]3.HRF11",
+                 "Other/Values/_3": "[PLC]3.HRF13", "Other/Bit": "[PLC]3.HR12.15"}
+        cells = set(sheet.itertext())
+        for path, address in paths.items():
+            self.assertEqual(_find_by_path(config["tags"], path)["opcItemPath"], address)
+            self.assertIn(address, cells)
+        self.assertEqual(_find_by_path(zero_config["tags"], "Other/Coil")["opcItemPath"], "[PLC]C0")
+        self.assertIn("Overlap", cells)
+        self.assertIn("Excluded", cells)
+        self.assertIn("Skipped", cells)
+        self.assertIn("=1+1", cells)
+        self.assertFalse(any(cell.tag.endswith("}f") for cell in sheet.iter()))
 
 
 class ParseTests(unittest.TestCase):

@@ -2,8 +2,7 @@
 
 ## Standalone converter
 
-Use Python 3.8 or newer. Keep `xsy_to_ignition_json.py`, `xsyimport.py`, and `library_types.py`
-in the same directory. The converter uses the Python standard library and runs offline.
+Use Python 3.8 or newer. Keep the converter and its Python modules together in this directory. The converter uses the Python standard library and runs offline.
 
 From the repository root, launch the file-picker app:
 
@@ -31,6 +30,29 @@ For the RGTCR sample, the converter produces 21 UDT definitions and 222 tags or 
 It reports seven x80 card variables, six DFB variables, and 279 variables excluded by the HMI filter.
 The JSON shape was compared with the checked-in Designer export. The actual Designer import is
 pending on the dev Gateway.
+
+### Modbus import
+
+Select **Modbus** in the standalone app. Enter the Ignition OPC server, the configured
+Ignition Modbus device name, the optional unit ID, and the Ignition item number that
+corresponds to PLC offset zero. The default item number is 1, so `%MW0` as an INT becomes
+`[Device]HR1`. Choose 0 if the configured connection uses `[Device]HR0` for that address.
+
+```text
+python tools/xsyimport/xsy_to_ignition_json.py input.XSY --method modbus --opc-server "Ignition OPC UA Server" --modbus-device M580 --unit-id 1
+```
+
+The converter writes tag JSON, the text report, and a filterable `.modbus-map.xlsx` workbook.
+The workbook shows the XSY address, PLC offset or range, exact OPC item path, mapping status,
+and review notes. It includes addressed variables outside the HMI filter for review.
+An overlap is flagged for each affected tag in the workbook. Check these addresses and the
+device word order against known PLC values before using the generated tags.
+
+Modbus mode uses explicitly located HMI variables. It supports `%M` coils, `%MW` holding
+registers and register bits, and `%MD`/`%MF` double-word locations. It expands supported
+one-dimensional elementary arrays into indexed tags. Unlocated symbols, DDTs without a
+verified member map, and unsupported address or type combinations are listed with skip reasons.
+Use OPC mode for symbolic access and UDT generation.
 
 ## Perspective workflow
 
