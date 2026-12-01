@@ -170,6 +170,59 @@ class ModbusTests(unittest.TestCase):
         self.assertFalse(any(cell.tag.endswith("}f") for cell in sheet.iter()))
 
 
+    def test_located_ddts_create_reusable_definitions_with_m580_offsets(self):
+        raw = b"""<VariablesExchangeFile>
+          <DDTSource DDTName="Pair"><structure>
+            <variables name="Low" typeName="BOOL"/>
+            <variables name="High" typeName="BOOL"/>
+          </structure></DDTSource>
+          <DDTSource DDTName="Example"><structure>
+            <variables name="Ready" typeName="BOOL"/>
+            <variables name="Flags" typeName="Pair"/>
+            <variables name="PV" typeName="REAL"/>
+            <variables name="Count" typeName="UINT"/>
+            <variables name="Done" typeName="BOOL"/>
+          </structure></DDTSource>
+          <dataBlock>
+            <variables name="First" typeName="Example" topologicalAddress="%MW100"/>
+            <variables name="Second" typeName="example" topologicalAddress="%MW200"/>
+            <variables name="Group" typeName="ARRAY[3..4] OF Example" topologicalAddress="%MW300"/>
+            <variables name="Misaligned" typeName="Example" topologicalAddress="%MW501"/>
+          </dataBlock>
+        </VariablesExchangeFile>"""
+        import modbus
+
+        plan, rows = modbus.plan(raw, SERVER, "PLC", unit_id=3, first_address=1)
+        self.assertEqual(plan.counts()["tag_create"], 4)
+        self.assertEqual(len(plan.udt_create), 1)
+        definition = plan.udt_create[0][1]
+        self.assertEqual(definition["name"], "Example_MB")
+        self.assertEqual(dict(plan.skipped).keys(), {"Misaligned"})
+
+        paths = {
+            "Ready": (0, 0, "HR101.0"),
+            "Flags/Low": (1, 8, "HR101.8"),
+            "Flags/High": (2, 0, "HR102.0"),
+            "PV": (4, None, "HRF103"),
+            "Count": (8, None, "HRUS105"),
+            "Done": (10, 0, "HR106.0"),
+        }
+        # Twelve bytes per instance: the first two array instances are six words apart.
+        self.assertEqual([tag["parameters"]["BaseAddress"]["value"] for _, tag in plan.tag_create],
+                         [101, 201, 301, 307])
+        workbook_rows = {row[4]: row for row in rows if row[3] == "Mapped"}
+        for path, (byte, bit, address) in paths.items():
+            member = _find_by_path(definition["tags"], path)
+            item = member["opcItemPath"]["binding"]
+            item = item.replace("{OPC Prefix}", "[PLC]3.")
+            item = item.replace("{BaseAddress+%d}" % (byte // 2), str(101 + byte // 2))
+            row = workbook_rows["Other/First/" + path]
+            self.assertEqual(item, "[PLC]3." + address)
+            self.assertEqual(row[8], bit)
+            self.assertEqual(row[10], item)
+            self.assertEqual(row[13:], ["Example_MB", byte])
+
+
 class ParseTests(unittest.TestCase):
     def test_hmi_filter_counts(self):
         m = X.parse(load_xsy())

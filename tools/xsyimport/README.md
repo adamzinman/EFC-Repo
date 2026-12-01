@@ -48,11 +48,24 @@ and review notes. It lists all addressed variables, including those the converte
 An overlap is flagged for each affected tag in the workbook. Check these addresses and the
 device word order against known PLC values before using the generated tags.
 
-Modbus mode selects variables with an assigned address regardless of the HMI checkbox. It supports `%M` coils, `%MW` holding
-registers and register bits, and `%MD`/`%MF` double-word locations. It expands supported
-one-dimensional elementary arrays into indexed tags. DDTs without a verified member map and unsupported address or type combinations
-are listed with skip reasons. Variables without an address are counted in the report.
-Use OPC mode for symbolic access and UDT generation.
+Modbus mode selects variables with an assigned address regardless of the HMI checkbox.
+It supports `%M` coils, `%MW` holding registers and explicit register bits, and `%MD`/`%MF`
+double-word locations for the supported scalar types. It expands one-dimensional arrays
+into indexed tags or UDT instances.
+
+Standard located M580 DDTs produce `<DDTName>_MB` definitions and instances. The converter
+reads member declarations in XSY order, applies the M580 byte, word and double-word
+alignment rules, and binds each member to the instance's `BaseAddress` plus its word offset.
+A BOOL in either byte of a word uses bit 0 or bit 8. Nested members appear in folders within
+the parent UDT to preserve their byte position. The Excel map shows each calculated byte
+offset and resolved member address.
+
+DDTs that contain strings are listed as skipped until their storage and padding are verified.
+Unsupported scalar types and address combinations are listed with skip reasons. Variables
+without an address are counted in the report. Check a pair of BOOL members and a known REAL
+on a development M580. Verify the device's word order and mask-write support before using
+bit writes. See Schneider's [Control Expert reference manual](https://www.se.com/us/en/download/document/35006144K01000/)
+and the [Ignition Modbus addressing guide](https://docs.inductiveautomation.com/docs/8.1/ignition-modules/opc-ua/opc-ua-drivers/modbus/modbus-addressing).
 
 ## Perspective workflow
 

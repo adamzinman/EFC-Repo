@@ -25,7 +25,7 @@ def write(path, settings, points):
     SubElement(view, "pane", {"ySplit": str(header_row), "topLeftCell": "A%d" % (header_row + 1),
                              "activePane": "bottomLeft", "state": "frozen"})
     columns = SubElement(sheet, "cols")
-    for index, width in enumerate((25, 25, 20, 14, 30, 20, 14, 14, 9, 18, 34, 62, 42), 1):
+    for index, width in enumerate((25, 25, 20, 14, 30, 20, 14, 14, 9, 18, 34, 62, 42, 24, 18), 1):
         SubElement(columns, "col", {"min": str(index), "max": str(index),
                                     "width": str(width), "customWidth": "1"})
     data = SubElement(sheet, "sheetData")
@@ -41,7 +41,7 @@ def write(path, settings, points):
                 cell.set("t", "inlineStr")
                 text = SubElement(SubElement(cell, "is"), "t", {"xml:space": "preserve"})
                 text.text = str(value)[:32767]
-    SubElement(sheet, "autoFilter", {"ref": "A%d:M%d" % (header_row, header_row + len(points))})
+    SubElement(sheet, "autoFilter", {"ref": "A%d:%s%d" % (header_row, chr(64 + len(HEADERS)), header_row + len(points))})
 
     types = Element("Types", {"xmlns": CONTENT})
     for extension, mime in (("xml", "application/xml"),

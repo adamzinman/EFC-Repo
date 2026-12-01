@@ -29,11 +29,19 @@ New tags use the planner's [group rules](../tools/xsyimport/xsyimport.py), such 
 Select OPC or Modbus in the file-picker app or via `--method`. Modbus mode uses the
 Control Expert `topologicalAddress` attribute and the configured Ignition Modbus device.
 Every variable with an assigned address is eligible regardless of its HMI flag.
-It emits scalar OPC tags using Ignition Modbus driver item paths. One-dimensional located
-arrays use indexed tags with type-dependent address strides. The workbook records the source
-address, PLC offsets, the generated item path and any skips or overlaps from the same conversion.
-DDT member offsets require an independently verified layout. The converter leaves those
-variables in the review workbook and skips them in Modbus JSON.
+It emits scalar OPC tags and `<DDTName>_MB` instances using Ignition Modbus item paths.
+Each definition uses the declared member order and M580 alignment rules from
+[Schneider manual 35006144](https://www.se.com/us/en/download/document/35006144K01000/),
+pages 128–129 and 151–154. BOOLs occupy one byte and use the value bit in the low or
+high byte of the holding register. Sixteen-bit members align to a word and supported
+32-bit members align to two words. The instance's `BaseAddress` includes the chosen
+Ignition numbering adjustment. Bindings use the documented
+[UDT parameter offsets](https://docs.inductiveautomation.com/docs/8.1/platform/tags/user-defined-types-udts/udt-parameters).
+
+The workbook shows member byte offsets, resolved item paths, and any skips or overlaps.
+Nested member folders preserve the XSY hierarchy. DDT layouts with unsupported members
+are skipped as a unit because an unknown member size can shift every address that follows.
+This currently includes DDTs with strings.
 
 For dev acceptance, read a known coil, 16-bit register, two-register REAL, and register bit
 from a disposable provider. Compare them with Control Expert and verify the configured
