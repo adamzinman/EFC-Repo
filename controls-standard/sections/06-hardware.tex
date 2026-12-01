@@ -40,7 +40,7 @@ Fiber Media Converter & \pcpart{https://www.phoenixcontact.com/en-pc/products/fo
 \end{longtable}
 
 \subsection{Low-Cost Option --- AutomationDirect Productivity2000}
-For low-cost applications, the standard PLC is the AutomationDirect Productivity2000 P2-622 CPU.
+The AutomationDirect Productivity2000 P2-622 CPU is the default low-cost PLC.
 
 \begin{longtable}{@{}P{3.23cm}P{2.80cm}P{10.88cm}@{}}
 \caption{AutomationDirect Productivity2000 --- Low-Cost Option}\label{tab:productivity2000} \\
@@ -65,6 +65,32 @@ Digital Output & \href{https://www.automationdirect.com/adc/shopping/catalog/pro
 \textsuperscript{\dag}\textit{\small Each I/O module also needs a P2-RTB / P2-RTB-1 terminal block or a ZIPLink cable.}
 
 Productivity2000 may be selected for a stand-alone, non-safety application with limited I/O, no high-availability requirement, a simple network interface, and no requirement for M580/X80 compatibility. Modicon M580 must be used when remote I/O, system growth, network segmentation, advanced diagnostics, redundancy, large memory, or integration with an existing Modicon architecture is required. The basis of design must record the selection. Remote I/O and termination hardware not listed above require technical approval before design release.
+
+\subsection{Low-Cost Option --- Modicon Momentum}\label{sec:momentum}
+The Schneider Electric Modicon Momentum \separt{171CBU98090} is an alternate for small, stand-alone, non-safety applications that benefit from using EcoStruxure Control Expert or reusing compatible Momentum hardware. Compare the installed cost with Productivity2000, including bases, terminal blocks, expansion adapters, software and spares. Confirm availability and service dates with the U.S. distributor. Schneider Electric UK lists December 1, 2027 as the CPU end-of-sale date.\footnote{\href{https://www.se.com/uk/en/product/171CBU98090/}{Schneider Electric UK, 171CBU98090 product lifecycle}.}
+
+The CPU mounts on one Momentum I/O base, which supplies its 5 V operating power. Use the mixed base where the point count and signal ranges fit. Use the dedicated bases in Table~\ref{tab:momentum-io} to select I/O for an engineered in-panel expansion. Additional bases each need their own communications adapter. For example, the \separt{170ENT11002} connects a Momentum base to the CPU's Modbus TCP I/O Scanner. Apply the technical approval provisions above to expansion hardware and retain M580 for projects that require remote I/O architecture. Order terminal blocks separately, such as the \separt{170XTS00100} screw terminals for the mixed base. Check the block type and quantity for each base.\footnote{\href{https://www.se.com/us/en/download/document/HRB44124/}{Schneider Electric HRB44124, Momentum for EcoStruxure Control Expert}, Appendix A and Ethernet I/O scanning. See also \href{https://download.se.com/files?p_Doc_Ref=31001697K01000\&p_File_Name=31001697_K01_000_22.pdf}{Schneider Electric 31001697, Momentum I/O Base User Guide} for wiring and terminals.}
+
+\begin{longtable}{@{}P{3.23cm}P{2.80cm}P{10.88cm}@{}}
+\caption{Modicon Momentum --- Standard I/O Bases}\label{tab:momentum-io} \\
+\toprule
+\rowcolor{tblhead}\textbf{Type} & \textbf{Part Number} & \textbf{Notes} \\
+\midrule
+\endfirsthead
+\multicolumn{3}{@{}l}{\small\textit{Table \thetable{} continued}} \\
+\toprule
+\rowcolor{tblhead}\textbf{Type} & \textbf{Part Number} & \textbf{Notes} \\
+\midrule
+\endhead
+Mixed I/O & \separt{170AMM09000} & 4 AI with 4--20 mA input range, 2 AO with 0--20 mA or $\pm$10 V ranges, 4 DI and 2 DO at 24 VDC. Configure all six analog channels to enable the discrete I/O. \\
+Analog Input & \separt{170AAI03000} & 8 differential inputs, including 4--20 mA. \\
+Analog Output & \separt{170AAO92100} & 4 outputs with a dedicated 4--20 mA range. \\
+Digital Input & \separt{170ADI34000} & 16 inputs, 24 VDC. \\
+Digital Output & \separt{170ADO34000} & 16 sourcing solid-state outputs, 24 VDC, 0.5 A per point. Check group and load limits. \\
+\bottomrule
+\end{longtable}
+
+\textbf{Ignition and OPC UA.} Connect the Ignition Gateway's Modbus TCP driver to the CPU's built-in Ethernet port. Maintain a PLC register map for status, measurements and commands. Configure the Ignition OPC item paths from that map. Perspective uses the resulting Ignition tags. The Gateway's OPC UA server can expose data to other OPC UA clients when needed. The CPU's documented Ethernet services include Modbus TCP. A separate vendor option is Schneider Electric EcoStruxure OPC UA Server Expert, single-license part number \separt{OFSUASCZZSPMZZ}, which connects to Momentum over Modbus TCP and provides an OPC UA endpoint on a separate host.\footnote{\href{https://docs.inductiveautomation.com/docs/8.1/ignition-modules/opc-ua/opc-ua-drivers/modbus/connecting-to-modbus-device}{Ignition 8.1 Modbus driver}, \href{https://docs.inductiveautomation.com/docs/8.1/ignition-modules/opc-ua/ignitions-opc-ua-server}{Ignition 8.1 OPC UA server}, \href{https://www.se.com/us/en/download/document/MFR53158/}{Schneider Electric MFR53158, EcoStruxure OPC UA Server Expert}, \href{https://www.se.com/us/en/faqs/FAQ000241571/}{Schneider Electric license references}.}
 
 \subsection{Panel Layout Consistency}
 Where a project includes multiple panels performing a similar function (e.g., a column control panel repeated across several production lines, or system variants that share a common core), panel layout --- DIN rail arrangement, sizing, and general internal organization --- should be kept as consistent as possible across those panels, even when their I/O content differs.
