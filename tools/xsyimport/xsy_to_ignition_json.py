@@ -15,6 +15,9 @@ import modbus_workbook
 import xsyimport as planner
 
 
+VERSION = "1.3.0"
+
+
 def provider_export(plan):
     """Build the same provider-root structure as the RGTCR Designer export."""
     root = {"name": "", "tagType": "Provider", "tags": []}
@@ -69,6 +72,7 @@ def convert(source, output, opc_server, prefix=planner.DEFAULT_PREFIX, overwrite
         plan, points = modbus.plan(raw, opc_server, device, unit_id, first_address)
         settings = [
             ("XSY source", source.name),
+            ("Converter version", VERSION),
             ("OPC server", opc_server.strip()),
             ("Ignition Modbus device", device.strip()),
             ("Unit ID", unit_id if unit_id is not None else "Driver default"),
@@ -132,7 +136,7 @@ def run_gui():
               file=sys.stderr)
         return 1
 
-    root.title("XSY to Ignition JSON")
+    root.title("XSY to Ignition JSON " + VERSION)
     root.columnconfigure(1, weight=1)
     source = tk.StringVar()
     server = tk.StringVar()
@@ -230,6 +234,7 @@ def run_gui():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="XSY to Ignition JSON " + VERSION)
     parser.add_argument("xsy", type=Path, nargs="?", help="Control Expert XSY export")
     parser.add_argument("-o", "--output", type=Path, help="destination tag JSON")
     parser.add_argument("--opc-server", help="exact OPC connection name configured in Ignition")
