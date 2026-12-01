@@ -1,208 +1,179 @@
 # -*- coding: utf-8 -*-
-"""XSY tag import: Designer and gateway glue (Jython 2.7, Ignition 8.1).
+"""Gateway-side XSY importer for Perspective (Jython 2.7).
 
-UNTESTED ON A GATEWAY. Every line marked VERIFY is an API or behaviour to confirm
-on the dev gateway before the first real import. The planning logic in
-xsyimport.py is tested offline (test_xsyimport.py).
-
-Install (gateway scripting project, inheritable library):
-  Project Library  efc/xsyimport.py      <- copy of tools/xsyimport/xsyimport.py
-  Project Library  efc/library_types.py  <- copy of tools/xsyimport/library_types.py (run build_library.py first)
-  Project Library  efc/xsyimport_gw.py   <- this file
-  Message handler  name "xsyImport"      -> calls  efc.xsyimport_gw.handle(payload)
-
-Run from the Designer Script Console:
-  from efc import xsyimport_gw
-  xsyimport_gw.designerRun()
-
-Flow: ask tag provider + OPC server, pick the .XSY, dry run on the gateway, save the report
-next to the file, confirm, apply, re-read and report what is left.
+Install as the efc.xsyimport_gw project script. Run the dev checks in
+docs/xsy-tag-import-strategy.md before enabling this view for a live provider.
 """
-import base64
-import datetime
+import hashlib
+import json
+from threading import RLock
+from time import time
+from uuid import uuid4
+from xml.etree.ElementTree import ParseError
 
 from efc import xsyimport as X
 
-PROJECT = "EFC_Tools"        # VERIFY: gateway scripting project that holds this library
-HANDLER = "xsyImport"        # VERIFY: message handler name registered in that project
+
 REQUIRED_ROLE = "Engineering"
+MAX_UPLOAD_BYTES = 10 * 1000 * 1000
+UPLOAD_TTL = 30 * 60
 
-log = system.util.getLogger("XsyImport")
-
-
-# ------------------------------------------------------------------- gateway side
-
-def _tree(path):
-    """Children of a tag folder, recursive. VERIFY: returns [] for a folder that does not exist."""
-    return system.tag.getConfiguration(path, True) or []
-
-
-def _ensure_folder(parent, name):
-    system.tag.configure(parent, [{"name": name, "tagType": "Folder"}], "i")
+# Keep XSY bytes and the reviewed plan on the Gateway. A view only carries the
+# upload token; it must match the authenticated session and the latest upload.
+_pending = {}
+_upload_lock = RLock()
+_apply_lock = RLock()
 
 
-def _provider(payload):
-    """'[name]' for the payload's tag provider. Every tag and type path is built from this."""
-    return "[" + payload["provider"] + "]"
+def _session_id(session):
+    if not session.props.auth.authenticated:
+        raise X.ImportRefused("Sign in to use the importer.")
+    return str(session.props.id)
 
 
-def _plan(payload):
-    raw = base64.b64decode(payload["data"])
-    PROVIDER = _provider(payload)
-    opts = {"opcServer": payload["opcServer"],
-            "prefix": payload.get("prefix") or X.DEFAULT_PREFIX,
-            "syncDocumentation": payload.get("syncDocumentation", True),
-            "layouts": [base64.b64decode(x) for x in payload.get("layouts") or []]}
-    tags = _tree(PROVIDER)                 # tag provider root, recursive
-    types = _tree(PROVIDER + "_types_")    # UDT definitions, flat under _types_
-    p = X.plan(raw, tags, types, opts)
-    header = ["XSY tag import, provider %s, OPC server %s" % (PROVIDER, opts["opcServer"]),
-              "UDTs flat in %s_types_, tags grouped by UDT under the provider root" % PROVIDER,
-              "Planner version %s" % X.VERSION, ""]
-    return p, X.report_text(p, header)
+def may_apply(session):
+    auth = session.props.auth
+    return bool(auth.authenticated and REQUIRED_ROLE in (auth.user.roles or []))
 
 
-def _apply(p, PROVIDER):
-    """Write a Plan under PROVIDER ('[name]'). Creates are 'i' (never overwrite), extends are 'i', doc updates are 'm'."""
-    bad = []
-    typesRoot = PROVIDER + "_types_"
-    for folder, js in p.udt_create:               # flat at the _types_ root; nested types were ordered first
-        for q in system.tag.configure(typesRoot, [js], "i"):
-            if not q.isGood():
-                bad.append("UDT %s: %s" % (js["name"], q))
-    for tname, members in p.udt_extend:
-        for q in system.tag.configure(typesRoot + "/" + tname, members, "i"):
-            if not q.isGood():
-                bad.append("UDT member %s.*: %s" % (tname, q))
-    made = set()
-    for folder, js in p.tag_create:                # create group folders (and array folders) as needed
-        parts = [x for x in folder.split("/") if x]
-        for depth in range(1, len(parts) + 1):
-            sub = "/".join(parts[:depth])
-            if sub not in made:
-                _ensure_folder(PROVIDER + "/".join(parts[:depth - 1]), parts[depth - 1])
-                made.add(sub)
-    for folder, js in p.tag_create:
-        for q in system.tag.configure(PROVIDER + folder, [js], "i"):    # "[prov]" + "Valves"
-            if not q.isGood():
-                bad.append("tag %s: %s" % (js["name"], q))
-    for path, props in p.tag_update:
-        parent, name = path.rsplit("/", 1)
-        props = dict(props)
-        props["name"] = name
-        for q in system.tag.configure(PROVIDER + parent, [props], "m"):
-            if not q.isGood():
-                bad.append("doc %s: %s" % (path, q))
-    return bad
+def upload(session, filename, data):
+    session_id = _session_id(session)
+    if not filename.lower().endswith(".xsy"):
+        raise X.ImportRefused("Select a Control Expert .XSY export.")
+    if not data or len(data) > MAX_UPLOAD_BYTES:
+        raise X.ImportRefused("The XSY must be non-empty and at most 10 MB.")
+    raw = "".join(chr(value & 0xFF) for value in data)  # Java byte[] -> Jython bytes
+    token = uuid4().hex
+    with _upload_lock:
+        now = time()
+        for key, item in list(_pending.items()):
+            if item["expires"] <= now:
+                del _pending[key]
+        _pending[session_id] = {
+            "token": token, "raw": raw, "expires": now + UPLOAD_TTL, "review": None,
+        }
+    return token
 
 
-def _may_apply(user):
+def _get_upload(session_id, token):
+    pending = _pending.get(session_id)
+    if not pending or pending["token"] != token or pending["expires"] <= time():
+        raise X.ImportRefused("Upload the XSY again. The current upload is unavailable.")
+    return pending
+
+
+def _tree(path, root_name):
+    """Accept the child list or a single enclosing provider/folder from getConfiguration."""
+    config = system.tag.getConfiguration(path, True) or []
+    if len(config) == 1:
+        root = config[0]
+        if (root.get("tagType") == "Provider" or
+                (root.get("tagType") == "Folder" and root.get("name") == root_name)):
+            return root.get("tags") or []
+    return config
+
+
+def _plan(raw, provider, opc_server, prefix):
+    if not provider or any(char in provider for char in "[]/\\"):
+        raise X.ImportRefused("Enter the tag provider name without path delimiters.")
+    if opc_server not in system.opc.getServers():
+        raise X.ImportRefused("Enter an OPC server name configured on this Gateway.")
+    base = "[%s]" % provider
+    providers = system.tag.browse("", {"tagType": "Provider"}).getResults()
+    if not any(str(item["fullPath"]) == base or str(item["name"]) == provider for item in providers):
+        raise X.ImportRefused("Tag provider %s was not found." % provider)
+
+    tags = _tree(base, None)
+    types = _tree(base + "_types_", "_types_")
+    return X.plan(raw, tags, types, {"opcServer": opc_server, "prefix": prefix})
+
+
+def _report(plan, settings):
+    return X.report_text(plan, [
+        "Tag provider: %s" % settings[0],
+        "OPC server: %s" % settings[1],
+        "OPC prefix: %s" % settings[2],
+    ])
+
+
+def _fingerprint(plan):
+    actions = (plan.udt_create, plan.udt_extend, plan.tag_create)
+    return hashlib.sha256(json.dumps(actions, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def dry_run(session, token, provider, opc_server, prefix):
+    session_id = _session_id(session)
+    settings = (provider.strip(), opc_server.strip(), prefix.strip())
+    with _upload_lock:
+        pending = _get_upload(session_id, token)
+        pending["review"] = None
     try:
-        # VERIFY: system.security.getRolesForUser exists on the target 8.1 build.
-        return REQUIRED_ROLE in system.security.getRolesForUser(user)
-    except Exception:
-        return False
+        plan = _plan(pending["raw"], *settings)
+    except ParseError as error:
+        raise X.ImportRefused("The XSY contains invalid XML: %s" % error)
+    with _upload_lock:
+        _get_upload(session_id, token)["review"] = (settings, _fingerprint(plan))
+    return {"report": _report(plan, settings), "canApply": may_apply(session) and not plan.is_noop()}
 
 
-def handle(payload):
-    """Message handler entry point. Returns a dict the Designer shows."""
-    dry = payload.get("dryRun", True)
-    if not dry and not _may_apply(payload.get("user", "")):
-        return {"error": "applying needs role %s" % REQUIRED_ROLE}
-    try:
-        p, text = _plan(payload)
-    except X.ImportRefused as e:
-        return {"error": str(e)}
-    if dry:
-        return {"report": text, "counts": p.counts()}
-    bad = _apply(p, _provider(payload))
-    p2, _ = _plan(payload)
-    log.info("XSY import provider %s by %s: %s; errors %d"
-             % (payload["provider"], payload.get("user", "?"), p.counts(), len(bad)))
-    return {"report": text, "counts": p.counts(), "errors": bad, "remaining": p2.counts()}
+def _configure(parent, tags, errors):
+    for result in system.tag.configure(parent, tags, "i"):
+        if not result.isGood():
+            errors.append("%s: %s" % (parent, result))
 
 
-# ------------------------------------------------------------------- Designer side
+def _apply(plan, base):
+    errors = []
+    types_root = base + "_types_"
+    for _, definition in plan.udt_create:
+        _configure(types_root, [definition], errors)
+        if errors:
+            return errors
+    for type_path, members in plan.udt_extend:
+        _configure(types_root + "/" + type_path, members, errors)
+        if errors:
+            return errors
 
-def _provider_names(ds):
-    """Provider names from system.tag.getProviders(). VERIFY: return type and column name on 8.1.
-
-    Handles a Dataset (a 'Name' column, else the first column), a list of strings, or a list of dicts.
-    """
-    names = []
-    try:
-        if hasattr(ds, "getRowCount"):
-            col = 0
-            for i in range(ds.getColumnCount()):
-                if str(ds.getColumnName(i)).lower() == "name":
-                    col = i
-            names = [ds.getValueAt(r, col) for r in range(ds.getRowCount())]
-        else:
-            for item in ds or []:
-                names.append(item.get("name") if isinstance(item, dict) else item)
-    except Exception:
-        log.warn("could not read tag providers from %r" % (ds,))
-    return [unicode(n) for n in names if n]    # noqa: F821 (Jython 2.7 only; this file never runs in CPython)
+    folders = set()
+    for folder, tag in plan.tag_create:
+        parent = ""
+        for name in folder.split("/"):
+            if not name:
+                continue
+            path = parent + "/" + name if parent else name
+            if path not in folders:
+                _configure(base + parent, [{"name": name, "tagType": "Folder"}], errors)
+                if errors:
+                    return errors
+                folders.add(path)
+            parent = path
+        _configure(base + folder, [tag], errors)
+        if errors:
+            return errors
+    return errors
 
 
-def designerRun():
-    # VERIFY: on 8.1 system.tag.getProviders() returns a dataset-like object (not a list of strings);
-    # confirm the return type and the column holding the provider name on the dev gateway.
-    ds = system.tag.getProviders()
-    names = _provider_names(ds)
-    if not names:
-        system.gui.messageBox("No tag providers found.")
-        return
-    provider = (system.gui.inputBox("Tag provider for this project. Available: %s" % ", ".join(names), "")
-                or "").strip().strip("[]")
-    if not provider:
-        return
-    if provider not in names:
-        system.gui.messageBox("'%s' is not a tag provider. Available: %s" % (provider, ", ".join(names)))
-        return
-    opc = (system.gui.inputBox("OPC server name for this project, as used by the UDT OPC Server parameter:", "")
-           or "").strip()
-    if not opc:
-        return
-    path = system.file.openFile("xsy")   # VERIFY: extension filter syntax in the 8.1 Designer
-    if not path:
-        return
-    raw = system.file.readFileAsBytes(path)
-    data = "".join([chr(b & 0xFF) for b in raw])     # Java byte[] -> raw bytes in Jython
-    layouts = []
-    while system.gui.confirm("Add a layout file for types the export does not define?\n"
-                             "(EFCLib v1 types are built in and never need one.)"):
-        lp = system.file.openFile("")   # VERIFY: no filter = any file type
-        if not lp:
-            break
-        layouts.append(base64.b64encode("".join([chr(b & 0xFF) for b in system.file.readFileAsBytes(lp)])))
-    payload = {"provider": provider, "opcServer": opc, "data": base64.b64encode(data), "dryRun": True,
-               "layouts": layouts}
-
-    res = system.util.sendRequest(PROJECT, HANDLER, payload)   # VERIFY: 8.1 sendRequest signature
-    if "error" in res:
-        system.gui.messageBox(res["error"])
-        return
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    reportPath = "%s_%s_%s_report.txt" % (path.rsplit(".", 1)[0], provider, stamp)
-    system.file.writeFile(reportPath, res["report"])
-    print(res["report"])
-    print("Report saved to %s" % reportPath)
-    c = res["counts"]
-    summary = ("Create %d UDT, extend %d UDT, create %d tags, update %d docs.\n"
-               "Conflicts (not changed): %d. Skipped: %d tags, %d UDTs.\n\nApply now?") % (
-        c["udt_create"], c["udt_extend"], c["tag_create"], c["tag_update"],
-        c["conflicts"], c["skipped"], c["udt_skipped"])
-    if not system.gui.confirm(summary):
-        return
-
-    payload["dryRun"] = False
-    res = system.util.sendRequest(PROJECT, HANDLER, payload)
-    if "error" in res:
-        system.gui.messageBox(res["error"])
-        return
-    errs = res.get("errors", [])
-    msg = "Applied. Errors: %d. Still to create after re-read: %s" % (len(errs), res.get("remaining"))
-    if errs:
-        msg += "\n" + "\n".join(errs[:20])
-    system.gui.messageBox(msg)
+def apply(session, token, provider, opc_server, prefix):
+    session_id = _session_id(session)
+    settings = (provider.strip(), opc_server.strip(), prefix.strip())
+    with _apply_lock:
+        if not may_apply(session):
+            raise X.ImportRefused("Applying changes requires the Engineering role.")
+        with _upload_lock:
+            pending = _get_upload(session_id, token)
+            if not pending["review"] or pending["review"][0] != settings:
+                raise X.ImportRefused("Run a dry run for the current settings before applying.")
+            reviewed = pending["review"][1]
+            pending["review"] = None
+        plan = _plan(pending["raw"], *settings)
+        if _fingerprint(plan) != reviewed:
+            raise X.ImportRefused("The provider changed after the dry run. Review a fresh dry run.")
+        with _upload_lock:
+            _get_upload(session_id, token)
+        errors = _apply(plan, "[%s]" % settings[0])
+        remaining = _plan(pending["raw"], *settings)
+        system.util.getLogger("XsyImport").info(
+            "Provider %s applied by %s; %s errors; remaining %s" %
+            (settings[0], session.props.auth.user.userName, len(errors), remaining.counts()))
+        return _report(remaining, settings) + "\n\nApply errors (%d)\n%s" % (
+            len(errors), "\n".join(errors))

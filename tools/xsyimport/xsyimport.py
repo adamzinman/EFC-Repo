@@ -13,7 +13,7 @@ Each project has its own tag provider: no line folder. Tag paths are relative to
 definitions are written flat at the root of _types_, and new tags are grouped into folders by UDT type.
 
 Policy:
-  * every HMI-flagged variable is imported (all tags shown on the HMI)
+  * only variables marked IsVariableHMI="-1" are eligible; DFBs and x80 card types are skipped
   * an existing UDT gets new members added; old members are never deleted, only reported
   * duplicates, tags no longer in the PLC and possible renames are reported, never changed
 """
@@ -27,9 +27,8 @@ except NameError:
 
 from library_types import LIBRARY_TYPES
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HMI_ATTR = "IsVariableHMI"
-HMI_TRUE = ("-1", "1", "TRUE")
 PARAM_PREFIX = "OPC Prefix"
 PARAM_SERVER = "OPC Server"
 PARAM_TAG = "Tag"
@@ -79,7 +78,6 @@ GROUPS = [
 DEFAULTS = {
     "opcServer": None,          # required: the OPC UA connection name, asked at run time
     "prefix": DEFAULT_PREFIX,   # OPC item prefix for elementary tags and UDT members
-    "syncDocumentation": True,  # a non-empty PLC comment overwrites Ignition Documentation; blank never does
     "groups": GROUPS,           # ordered (regex, folder) pairs: UDT type name -> folder under the provider root
     "library": None,            # library layouts; defaults to library_types.LIBRARY_TYPES
     "layouts": None,            # extra layout files (bytes) for types the export does not define
@@ -141,7 +139,7 @@ def parse(data):
         attrs = [a for a in v.findall("attribute") if a.get("name") == HMI_ATTR]
         if attrs:
             m.flagged += 1
-        if any((a.get("value") or "").strip().upper() in HMI_TRUE for a in attrs):
+        if any(a.get("value") == "-1" for a in attrs):
             m.hmi.append((v.get("name"), (v.get("typeName") or "").strip(), _comment(v)))
     if m.total and m.flagged == 0:
         raise ImportRefused("export has no %s attributes; re-export with attributes included. "
@@ -229,7 +227,11 @@ def _classify(tn, model):
     dt = _elem(tn)
     if dt:
         return "elem", dt
-    if tn in model.ddts or tn in model.fbs:
+    if tn in model.fbs or tn.upper().startswith("DFB_"):
+        raise _Skip("DFB type %s is excluded from the import" % tn)
+    if tn.upper().startswith("T_U_"):
+        raise _Skip("x80 I/O card type %s is excluded from the import" % tn)
+    if tn in model.ddts:
         return "udt", tn
     raise _Skip("type %s is not elementary and not defined in the export, a layout file or EFCLib v1" % tn)
 
@@ -253,7 +255,7 @@ def _nested(name, type_id, comment, suffix):
 
 
 class _Types(object):
-    """UDT definitions for every DDT/FB the import can reach. Built once per type, nested types first."""
+    """UDT definitions for every DDT the import can reach. Built once per type, nested types first."""
 
     def __init__(self, model, prefix):
         self.model = model
@@ -283,8 +285,8 @@ class _Types(object):
             res = ({"name": name, "tagType": "UdtType",
                     "parameters": {
                         PARAM_PREFIX: {"dataType": "String", "value": self.prefix},
-                        PARAM_SERVER: {"dataType": "String", "value": ""},
-                        PARAM_TAG: {"dataType": "String", "value": ""}},
+                        PARAM_SERVER: {"dataType": "String"},
+                        PARAM_TAG: {"dataType": "String"}},
                     "tags": tags}, None)
         self.done[name] = res
         if res[0] is not None and name not in self.order:
@@ -374,15 +376,8 @@ def records(nodes, base=""):
 
 
 def types_index(nodes):
-    """{UDT name: {member: {tagType, dataType, typeId}}} for the children of _types_ (flat)."""
-    out = {}
-    for n in nodes or []:
-        if n.get("tagType") != "UdtType":
-            continue
-        out[n["name"]] = dict((m["name"], {"tagType": m.get("tagType"), "dataType": m.get("dataType"),
-                                           "typeId": m.get("typeId")})
-                              for m in (n.get("tags") or []) if m.get("name"))
-    return out
+    """Index flat UDT definitions by name."""
+    return {node["name"]: node for node in nodes or [] if node.get("tagType") == "UdtType"}
 
 
 def _last(path):
@@ -399,7 +394,9 @@ class Plan(object):
         self.udt_diff = []      # (type name, member, message): reported, not changed
         self.udt_skipped = []   # (type name, reason)
         self.tag_create = []    # (folder relative to the provider root, tag json)
-        self.tag_update = []    # (full path, {property: value}) documentation only
+        self.tag_update = []    # retained for callers; existing tags are never updated
+        self.variables_total = 0
+        self.variables_hmi = 0
         self.exists = []        # (variable or element, path): already in Ignition, nothing to do
         self.conflicts = []     # (variable, message): reported, not changed
         self.duplicates = []    # (PLC identity, [paths]): reported, not changed
@@ -415,10 +412,44 @@ class Plan(object):
                 "tag_update": len(self.tag_update), "exists": len(self.exists),
                 "conflicts": len(self.conflicts), "duplicates": len(self.duplicates),
                 "not_in_plc": len(self.not_in_plc), "renames": len(self.renames),
-                "library_diffs": len(self.library), "skipped": len(self.skipped)}
+                "library_diffs": len(self.library), "skipped": len(self.skipped),
+                "variables_total": self.variables_total, "variables_hmi": self.variables_hmi,
+                "variables_excluded": self.variables_total - self.variables_hmi}
 
     def is_noop(self):
         return not (self.udt_create or self.udt_extend or self.tag_create or self.tag_update)
+
+
+def _plan_members(plan, type_name, folder, current, desired):
+    """Add missing members under their immediate parent, including members in folders."""
+    current_by_name = {member["name"]: member for member in current if member.get("name")}
+    desired_names = {member["name"] for member in desired}
+    missing = []
+    for member in desired:
+        name = member["name"]
+        path = folder + "/" + name if folder else name
+        existing = current_by_name.get(name)
+        if existing is None:
+            missing.append(member)
+            continue
+        tag_type = member["tagType"]
+        if existing.get("tagType") != tag_type:
+            plan.udt_diff.append((type_name, path, "tag kind %s in Ignition, %s in PLC; kept" %
+                                  (existing.get("tagType"), tag_type)))
+        elif tag_type == "Folder":
+            _plan_members(plan, type_name, path, existing.get("tags") or [], member["tags"])
+        elif tag_type == "AtomicTag" and existing.get("dataType") != member["dataType"]:
+            plan.udt_diff.append((type_name, path, "dataType %s in Ignition, %s in PLC; kept" %
+                                  (existing.get("dataType"), member["dataType"])))
+        elif tag_type == "UdtInstance" and _last(existing.get("typeId")) != _last(member["typeId"]):
+            plan.udt_diff.append((type_name, path, "type %s in Ignition, %s in PLC; kept" %
+                                  (existing.get("typeId"), member["typeId"])))
+    if missing:
+        target = type_name + "/" + folder if folder else type_name
+        plan.udt_extend.append((target, missing))
+    for name in sorted(set(current_by_name) - desired_names):
+        path = folder + "/" + name if folder else name
+        plan.udt_stale.append((type_name, path))
 
 
 def _group_of(tn, model, groups):
@@ -441,16 +472,17 @@ def plan(data, tag_tree, types_tree, options=None):
 
     tag_tree    children of the provider root (getConfiguration("[prov]", True)); paths are relative to it
     types_tree  children of _types_, the root of the provider's UDT folder (UDTs are written flat there)
-    options     opcServer (required), prefix, syncDocumentation, groups, library,
+    options     opcServer (required), prefix, groups, library,
                 layouts (list of bytes: extra Control Expert exports / DDT files that define types)
     """
     opts = dict(DEFAULTS)
     opts.update(options or {})
     if not (opts["opcServer"] or "").strip():
         raise ImportRefused("OPC server name is required")
-    prefix = opts["prefix"]
+    prefix = (opts["prefix"] or "").strip()
+    if not prefix:
+        raise ImportRefused("OPC item prefix is required")
     server = opts["opcServer"].strip()
-    sync_doc = bool(opts["syncDocumentation"])
     groups = [(re.compile(rx), folder) for rx, folder in opts["groups"]]
 
     model = parse(data)
@@ -478,6 +510,8 @@ def plan(data, tag_tree, types_tree, options=None):
                 by_identity.setdefault(ident, []).append(r["path"])
 
     p = Plan()
+    p.variables_total = model.total
+    p.variables_hmi = len(model.hmi)
     p.library = lib_diffs
     wanted = set()             # PLC identities the export still exposes
     new_docs = []              # (name, tagType, type, documentation) of tags this run creates
@@ -494,8 +528,9 @@ def plan(data, tag_tree, types_tree, options=None):
             if rec["dataType"] and rec["dataType"] != dt:
                 p.conflicts.append((expr, "dataType %s in Ignition, %s in PLC; not changed"
                                     % (rec["dataType"], dt)))
-            if sync_doc and comment and rec["documentation"] != comment:
-                p.tag_update.append((rec["path"], {"tagType": "AtomicTag", "documentation": comment}))
+            return
+        if name in used.get(folder, {}):
+            p.skipped.append((expr, "name already used under %s" % folder))
             return
         p.tag_create.append((folder, {
             "name": name, "tagType": "AtomicTag", "valueSource": "opc", "dataType": dt,
@@ -505,17 +540,22 @@ def plan(data, tag_tree, types_tree, options=None):
     def instance_here(name, expr, type_name, comment, folder):
         wanted.add(expr)
         rec = inst.get(expr)
+        if rec is None and expr in atoms:
+            p.conflicts.append((expr, "atomic tag in Ignition, UDT %s in PLC; kept" % type_name))
+            return
         if rec:
             p.exists.append((expr, rec["path"]))
             if _last(rec["typeId"]) != type_name:
                 p.conflicts.append((expr, "type %s in Ignition, %s in PLC; not changed"
                                     % (rec["typeId"], type_name)))
-            if sync_doc and comment and rec["documentation"] != comment:
-                p.tag_update.append((rec["path"], {"tagType": "UdtInstance", "documentation": comment}))
+            return
+        if name in used.get(folder, {}):
+            p.skipped.append((expr, "name already used under %s" % folder))
             return
         p.tag_create.append((folder, {
             "name": name, "tagType": "UdtInstance", "typeId": type_name,
-            "parameters": {PARAM_SERVER: {"dataType": "String", "value": server},
+            "parameters": {PARAM_PREFIX: {"dataType": "String", "value": prefix},
+                           PARAM_SERVER: {"dataType": "String", "value": server},
                            PARAM_TAG: {"dataType": "String", "value": expr}},
             "documentation": comment}))
         new_docs.append((name, "UdtInstance", type_name, comment))
@@ -531,6 +571,9 @@ def plan(data, tag_tree, types_tree, options=None):
             if ek == "elem":
                 atomic_here(name, expr, ARRAY_OF[ev], comment, folder)
             else:
+                if used.get(folder, {}).get(name, "Folder") != "Folder":
+                    p.skipped.append((expr, "name already used under %s" % folder))
+                    return
                 for i in range(lo, hi + 1):
                     place("_%d" % i, et, comment, "%s[%d]" % (expr, i), "%s/%s" % (folder, name))
         else:
@@ -545,11 +588,7 @@ def plan(data, tag_tree, types_tree, options=None):
         if not ok:
             p.skipped.append((vname, why))
             continue
-        matched = vname in atoms or vname in inst
         folder = _group_of(tn, model, groups)
-        if not matched and used.get(folder, {}).get(vname, "Folder") != "Folder":
-            p.skipped.append((vname, "name already used by another tag under %s" % folder))
-            continue
         place(vname, tn, comment, vname, folder)
 
     # UDT definitions: create missing types, add missing members, report the rest.
@@ -558,25 +597,7 @@ def plan(data, tag_tree, types_tree, options=None):
         if tname not in existing_types:
             p.udt_create.append(("", js))
             continue
-        cur = existing_types[tname]
-        missing = []
-        for t in js["tags"]:
-            have = cur.get(t["name"])
-            if have is None:
-                missing.append(t)
-                continue
-            if t["tagType"] == "AtomicTag" and have["dataType"] != t["dataType"]:
-                p.udt_diff.append((tname, t["name"], "dataType %s in Ignition, %s in PLC; not changed"
-                                   % (have["dataType"], t["dataType"])))
-            if t["tagType"] == "UdtInstance" and _last(have["typeId"]) != _last(t["typeId"]):
-                p.udt_diff.append((tname, t["name"], "type %s in Ignition, %s in PLC; not changed"
-                                   % (_last(have["typeId"]), _last(t["typeId"]))))
-        if missing:
-            p.udt_extend.append((tname, missing))
-        mine = set(t["name"] for t in js["tags"])
-        for m in cur:
-            if m not in mine:
-                p.udt_stale.append((tname, m))
+        _plan_members(p, tname, "", existing_types[tname].get("tags") or [], js["tags"])
 
     for tname, (js, why) in types.done.items():
         if js is None:
@@ -604,6 +625,8 @@ def plan(data, tag_tree, types_tree, options=None):
 
 def report_text(p, header):
     lines = list(header)
+    lines.append('XSY variables: %d total, %d HMI-enabled, %d excluded by the HMI filter.' %
+                 (p.variables_total, p.variables_hmi, p.variables_total - p.variables_hmi))
 
     def section(title, items, fmt):
         lines.append("")
@@ -616,7 +639,6 @@ def report_text(p, header):
     section("EXTENDED UDT (new members added)", p.udt_extend,
             lambda it: "%s: + %s" % (it[0], ", ".join(t["name"] for t in it[1])))
     section("NEW TAG", p.tag_create, lambda it: "%s  (%s)" % (it[0] + "/" + it[1]["name"] if it[0] else it[1]["name"], it[1]["tagType"]))
-    section("DOCUMENTATION UPDATE", p.tag_update, lambda it: "%s" % it[0])
     section("UP TO DATE", p.exists, lambda it: "%s -> %s" % (it[0], it[1]))
     section("DUPLICATE (reported, not changed)", p.duplicates, lambda it: "%s: %s" % (it[0], ", ".join(it[1])))
     section("NOT IN PLC (kept, not deleted)", p.not_in_plc, lambda it: "%s -> %s" % it)

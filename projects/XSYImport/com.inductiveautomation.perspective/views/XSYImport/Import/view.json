@@ -1,22 +1,18 @@
 {
   "custom": {
-    "providers": [],
-    "provider": null,
+    "provider": "",
     "opcServer": "",
-    "fileB64": null,
+    "prefix": "ns=2;s=0:",
+    "filename": "",
     "report": "",
-    "counts": "",
     "canApply": false,
-    "payload": null
+    "uploadToken": null
   },
   "params": {},
   "props": {
     "defaultSize": {
       "width": 900,
       "height": 700
-    },
-    "style": {
-      "padding": "16px"
     }
   },
   "root": {
@@ -27,62 +23,28 @@
     },
     "props": {
       "direction": "column",
-      "gap": "10px"
-    },
-    "events": {
-      "component": {
-        "onStartup": {
-          "type": "script",
-          "config": {
-            "script": "from efc import xsyimport_gw as g\nrows = g._provider_names(system.tag.getProviders())   # VERIFY: return type on 8.1\nself.view.custom.providers = [{\"label\": n, \"value\": n} for n in rows]\nself.view.custom.report = \"Pick a provider, the OPC server name and a .XSY file, then Dry run.\"\nself.view.custom.canApply = False\n"
-          }
-        }
+      "style": {
+        "padding": "16px",
+        "gap": "10px"
       }
     },
     "children": [
       {
-        "type": "ia.display.label",
+        "type": "ia.input.text-field",
         "version": 0,
         "meta": {
-          "name": "Title"
-        },
-        "position": {
-          "x": 0,
-          "y": 0,
-          "width": 0,
-          "height": 0
+          "name": "provider"
         },
         "props": {
-          "text": "XSY tag import",
-          "style": {
-            "fontSize": "20px",
-            "fontWeight": "bold"
-          }
-        }
-      },
-      {
-        "type": "ia.input.dropdown",
-        "version": 0,
-        "meta": {
-          "name": "Provider"
-        },
-        "props": {
-          "placeholder": "Tag provider"
+          "placeholder": "Tag provider name"
         },
         "propConfig": {
-          "props.options": {
+          "props.text": {
             "binding": {
               "type": "property",
               "config": {
-                "path": "view.custom.providers"
-              }
-            }
-          },
-          "props.value": {
-            "binding": {
-              "type": "property",
-              "config": {
-                "path": "view.custom.provider"
+                "path": "view.custom.provider",
+                "bidirectional": true
               }
             }
           }
@@ -92,17 +54,39 @@
         "type": "ia.input.text-field",
         "version": 0,
         "meta": {
-          "name": "OPC"
+          "name": "opcServer"
         },
         "props": {
-          "placeholder": "OPC server name for this project"
+          "placeholder": "OPC server name"
         },
         "propConfig": {
-          "props.value": {
+          "props.text": {
             "binding": {
               "type": "property",
               "config": {
-                "path": "view.custom.opcServer"
+                "path": "view.custom.opcServer",
+                "bidirectional": true
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.input.text-field",
+        "version": 0,
+        "meta": {
+          "name": "prefix"
+        },
+        "props": {
+          "placeholder": "OPC item prefix"
+        },
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "property",
+              "config": {
+                "path": "view.custom.prefix",
+                "bidirectional": true
               }
             }
           }
@@ -115,14 +99,38 @@
           "name": "XsyFile"
         },
         "props": {
-          "accept": ".xsy,.XSY"
+          "supportedFileTypes": [
+            "xsy",
+            "XSY"
+          ],
+          "fileSizeLimit": 10,
+          "maxUploads": 1
         },
         "events": {
           "component": {
-            "onFileUploaded": {
+            "onFileReceived": {
               "type": "script",
+              "scope": "G",
               "config": {
-                "script": "# VERIFY: name of the FileUpload event and where the uploaded bytes arrive on 8.1\nimport base64\nself.view.custom.fileB64 = base64.b64encode(event.file.read()) if hasattr(event, \"file\") else None\n"
+                "script": "\tfrom efc import xsyimport_gw as g\n\tfrom efc.xsyimport import ImportRefused\n\tc = self.view.custom\n\ttry:\n\t    c.canApply = False\n\t    c.uploadToken = None\n\t    c.filename = \"\"\n\t    c.uploadToken = g.upload(self.session, event.file.name, event.file.getBytes())\n\t    c.filename = event.file.name\n\t    c.report = \"File received. Run a dry run to review the changes.\"\n\texcept ImportRefused as error:\n\t    c.report = str(error)\n\texcept Exception as error:\n\t    system.util.getLogger('XsyImport').error(str(error))\n\t    c.report = 'Importer error. Check the Gateway logs and run a fresh dry run.'"
+              }
+            }
+          }
+        }
+      },
+      {
+        "type": "ia.display.label",
+        "version": 0,
+        "meta": {
+          "name": "Filename"
+        },
+        "props": {},
+        "propConfig": {
+          "props.text": {
+            "binding": {
+              "type": "property",
+              "config": {
+                "path": "view.custom.filename"
               }
             }
           }
@@ -136,7 +144,9 @@
         },
         "props": {
           "direction": "row",
-          "gap": "10px"
+          "style": {
+            "gap": "10px"
+          }
         },
         "children": [
           {
@@ -145,12 +155,6 @@
             "meta": {
               "name": "DryRun"
             },
-            "position": {
-              "x": 0,
-              "y": 0,
-              "width": 0,
-              "height": 0
-            },
             "props": {
               "text": "Dry run"
             },
@@ -158,8 +162,9 @@
               "component": {
                 "onActionPerformed": {
                   "type": "script",
+                  "scope": "G",
                   "config": {
-                    "script": "from efc import xsyimport_gw as g\nc = self.view.custom\nif not c.provider or not c.opcServer or not c.fileB64:\n    c.report = \"Provider, OPC server name and an XSY file are all required.\"\n    c.canApply = False\nelse:\n    payload = {\"provider\": c.provider, \"opcServer\": c.opcServer, \"data\": c.fileB64,\n               \"dryRun\": True, \"user\": session.props.auth.user.userName,   # VERIFY: userName property\n               \"layouts\": []}\n    res = g.handle(payload)\n    if \"error\" in res:\n        c.report = res[\"error\"]\n        c.canApply = False\n    else:\n        c.report = res[\"report\"]\n        c.counts = \"%d UDT, %d tags, %d conflicts, %d skipped\" % (\n            res[\"counts\"][\"udt_create\"], res[\"counts\"][\"tag_create\"],\n            res[\"counts\"][\"conflicts\"], res[\"counts\"][\"skipped\"])\n        c.payload = payload\n        c.canApply = True\n"
+                    "script": "\tfrom efc import xsyimport_gw as g\n\tfrom efc.xsyimport import ImportRefused\n\tc = self.view.custom\n\ttry:\n\t    c.canApply = False\n\t    result = g.dry_run(self.session, c.uploadToken, c.provider, c.opcServer, c.prefix)\n\t    c.report = result[\"report\"]\n\t    c.canApply = result[\"canApply\"]\n\texcept ImportRefused as error:\n\t    c.report = str(error)\n\texcept Exception as error:\n\t    system.util.getLogger('XsyImport').error(str(error))\n\t    c.report = 'Importer error. Check the Gateway logs and run a fresh dry run.'"
                   }
                 }
               }
@@ -171,24 +176,9 @@
             "meta": {
               "name": "Apply"
             },
-            "position": {
-              "x": 0,
-              "y": 0,
-              "width": 0,
-              "height": 0
-            },
             "props": {
-              "text": "Apply"
-            },
-            "events": {
-              "component": {
-                "onActionPerformed": {
-                  "type": "script",
-                  "config": {
-                    "script": "from efc import xsyimport_gw as g\nc = self.view.custom\nif not c.canApply or not c.payload:\n    c.report = \"Run a dry run first.\"\nelse:\n    payload = dict(c.payload)\n    payload[\"dryRun\"] = False\n    res = g.handle(payload)\n    if \"error\" in res:\n        c.report = res[\"error\"]\n    else:\n        errs = res.get(\"errors\", [])\n        c.report = res[\"report\"] + \"\\n\\nApplied. Errors: %d. Left after re-read: %s\" % (len(errs), res.get(\"remaining\"))\n        if errs:\n            c.report += \"\\n\" + \"\\n\".join(errs[:50])\n    c.canApply = False\n    c.payload = None\n"
-                  }
-                }
-              }
+              "text": "Apply",
+              "enabled": false
             },
             "propConfig": {
               "props.enabled": {
@@ -199,29 +189,20 @@
                   }
                 }
               }
-            }
-          }
-        ]
-      },
-      {
-        "type": "ia.display.label",
-        "version": 0,
-        "meta": {
-          "name": "Counts"
-        },
-        "propConfig": {
-          "props.text": {
-            "binding": {
-              "type": "property",
-              "config": {
-                "path": "view.custom.counts"
+            },
+            "events": {
+              "component": {
+                "onActionPerformed": {
+                  "type": "script",
+                  "scope": "G",
+                  "config": {
+                    "script": "\tfrom efc import xsyimport_gw as g\n\tfrom efc.xsyimport import ImportRefused\n\tc = self.view.custom\n\ttry:\n\t    c.canApply = False\n\t    c.report = g.apply(self.session, c.uploadToken, c.provider, c.opcServer, c.prefix)\n\texcept ImportRefused as error:\n\t    c.report = str(error)\n\texcept Exception as error:\n\t    system.util.getLogger('XsyImport').error(str(error))\n\t    c.report = 'Importer error. Check the Gateway logs and run a fresh dry run.'"
+                  }
+                }
               }
             }
           }
-        },
-        "props": {
-          "text": ""
-        }
+        ]
       },
       {
         "type": "ia.input.text-area",
@@ -234,6 +215,10 @@
           "style": {
             "fontFamily": "monospace"
           }
+        },
+        "position": {
+          "grow": 1,
+          "basis": "240px"
         },
         "propConfig": {
           "props.text": {
