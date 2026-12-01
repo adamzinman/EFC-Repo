@@ -7,9 +7,14 @@ import copy
 import json
 import os
 import re
+import tempfile
 import unittest
+from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import xsyimport as X
+from xsy_to_ignition_json import convert, map_path, report_path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLES = os.path.join(HERE, "..", "..", "samples", "xsy-import")
@@ -42,7 +47,7 @@ def apply_sim(p, tag_tree, types_tree):
     for tf, js in p.udt_create:
         types.append(copy.deepcopy(js))
     for tname, members in p.udt_extend:
-        node = next(n for n in types if n.get("name") == tname)
+        node = _find_by_path(types, tname)
         node.setdefault("tags", []).extend(copy.deepcopy(members))
     for fold, js in p.tag_create:
         # fold is relative to the provider root ("Motors", "Valves/Spare_Valve"): create each level if needed
@@ -71,6 +76,153 @@ def _find_by_path(tree, path):
         nodes = node.get("tags", [])
 
 
+class StandaloneTests(unittest.TestCase):
+    def test_rgtcr_conversion_matches_provider_export_shape(self):
+        prefix = "nsu=urn:dev:plc;s=0:"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "rgtcr.json"
+            counts = convert(Path(XSY), output, SERVER, prefix)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            report = report_path(output).read_text(encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                convert(Path(XSY), output, SERVER, prefix)
+
+        reference = load_tags()
+        self.assertEqual(config["tagType"], reference["tagType"])
+        self.assertEqual(config["name"], reference["name"])
+        self.assertEqual(config["tags"][0]["name"], "_types_")
+        self.assertEqual((counts["udt_create"], counts["tag_create"], counts["skipped"]),
+                         (21, 222, 13))
+        self.assertIn("279 excluded by the HMI filter", report)
+        self.assertIn("Fill_Press: DFB type DFB_TMR", report)
+        self.assertIn("x80 I/O card type", report)
+
+        udt = _find_by_path(config["tags"], "_types_/DDT_Valve")
+        self.assertEqual(udt["parameters"]["Tag"], {"dataType": "String"})
+        self.assertEqual(udt["parameters"]["OPC Server"], {"dataType": "String"})
+        station = _find_by_path(config["tags"], "Stations/Station/_1")
+        self.assertEqual(station["parameters"]["Tag"]["value"], "Station[1]")
+        self.assertEqual(station["parameters"]["OPC Prefix"]["value"], prefix)
+        self.assertEqual(station["parameters"]["OPC Server"]["value"], SERVER)
+        other = folder(config["tags"], "Other")
+        atomic = next(tag for tag in other if tag["tagType"] == "AtomicTag")
+        self.assertEqual(atomic["opcItemPath"], prefix + atomic["name"])
+        self.assertNotIn("value", atomic)
+
+
+class ModbusTests(unittest.TestCase):
+    def test_modbus_json_and_review_use_the_same_addresses(self):
+        raw = b"""<VariablesExchangeFile><dataBlock>
+          <variables name="Coil" typeName="EBOOL" topologicalAddress="%M0">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Values" typeName="ARRAY[2..3] OF REAL" topologicalAddress="%MF10">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Bit" typeName="BOOL" topologicalAddress="%MW11.15">
+            <comment>=1+1</comment><attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="DDT" typeName="T_Custom" topologicalAddress="%MW90">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="Overflow" typeName="REAL" topologicalAddress="%MF65535">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+          <variables name="MissingHMIFlag" typeName="INT" topologicalAddress="%MW0"/>
+          <variables name="UncheckedHMI" typeName="INT" topologicalAddress="%MW1">
+            <attribute name="IsVariableHMI" value="0"/>
+          </variables>
+          <variables name="NoAddress" typeName="INT" topologicalAddress=" ">
+            <attribute name="IsVariableHMI" value="-1"/>
+          </variables>
+        </dataBlock></VariablesExchangeFile>"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sample.xsy"
+            source.write_bytes(raw)
+            output = Path(directory) / "tags.json"
+            counts = convert(source, output, SERVER, method="modbus", device="PLC", unit_id=3)
+            config = json.loads(output.read_text(encoding="utf-8"))
+            with ZipFile(map_path(output)) as archive:
+                self.assertIsNone(archive.testzip())
+                sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+            zero = Path(directory) / "zero.json"
+            source.write_bytes(raw.replace(b"IsVariableHMI", b"OtherAttribute"))
+            convert(source, zero, SERVER, method="modbus", device="PLC", first_address=0)
+            zero_config = json.loads(zero.read_text(encoding="utf-8"))
+
+        self.assertEqual(counts["tag_create"], 6)
+        self.assertEqual(counts["variables_addressed"], 7)
+        self.assertEqual(counts["skipped"], 2)
+        self.assertEqual(counts["variables_excluded"], 1)
+        paths = {"Other/Coil": "[PLC]3.C1", "Other/Values/_2": "[PLC]3.HRF11",
+                 "Other/Values/_3": "[PLC]3.HRF13", "Other/Bit": "[PLC]3.HR12.15",
+                 "Other/MissingHMIFlag": "[PLC]3.HR1", "Other/UncheckedHMI": "[PLC]3.HR2"}
+        cells = set(sheet.itertext())
+        for path, address in paths.items():
+            self.assertEqual(_find_by_path(config["tags"], path)["opcItemPath"], address)
+            self.assertIn(address, cells)
+        self.assertEqual(_find_by_path(zero_config["tags"], "Other/Coil")["opcItemPath"], "[PLC]C0")
+        self.assertIn("Overlap", cells)
+        self.assertNotIn("Excluded", cells)
+        self.assertNotIn("NoAddress", cells)
+        self.assertIn("Skipped", cells)
+        self.assertIn("=1+1", cells)
+        self.assertFalse(any(cell.tag.endswith("}f") for cell in sheet.iter()))
+
+
+    def test_located_ddts_create_reusable_definitions_with_m580_offsets(self):
+        raw = b"""<VariablesExchangeFile>
+          <DDTSource DDTName="Pair"><structure>
+            <variables name="Low" typeName="BOOL"/>
+            <variables name="High" typeName="BOOL"/>
+          </structure></DDTSource>
+          <DDTSource DDTName="Example"><structure>
+            <variables name="Ready" typeName="BOOL"/>
+            <variables name="Flags" typeName="Pair"/>
+            <variables name="PV" typeName="REAL"/>
+            <variables name="Count" typeName="UINT"/>
+            <variables name="Done" typeName="BOOL"/>
+          </structure></DDTSource>
+          <dataBlock>
+            <variables name="First" typeName="Example" topologicalAddress="%MW100"/>
+            <variables name="Second" typeName="example" topologicalAddress="%MW200"/>
+            <variables name="Group" typeName="ARRAY[3..4] OF Example" topologicalAddress="%MW300"/>
+            <variables name="Misaligned" typeName="Example" topologicalAddress="%MW501"/>
+          </dataBlock>
+        </VariablesExchangeFile>"""
+        import modbus
+
+        plan, rows = modbus.plan(raw, SERVER, "PLC", unit_id=3, first_address=1)
+        self.assertEqual(plan.counts()["tag_create"], 4)
+        self.assertEqual(len(plan.udt_create), 1)
+        definition = plan.udt_create[0][1]
+        self.assertEqual(definition["name"], "Example_MB")
+        self.assertEqual(dict(plan.skipped).keys(), {"Misaligned"})
+
+        paths = {
+            "Ready": (0, 0, "HR101.0"),
+            "Flags/Low": (1, 8, "HR101.8"),
+            "Flags/High": (2, 0, "HR102.0"),
+            "PV": (4, None, "HRF103"),
+            "Count": (8, None, "HRUS105"),
+            "Done": (10, 0, "HR106.0"),
+        }
+        # Twelve bytes per instance: the first two array instances are six words apart.
+        self.assertEqual([tag["parameters"]["BaseAddress"]["value"] for _, tag in plan.tag_create],
+                         [101, 201, 301, 307])
+        workbook_rows = {row[4]: row for row in rows if row[3] == "Mapped"}
+        for path, (byte, bit, address) in paths.items():
+            member = _find_by_path(definition["tags"], path)
+            item = member["opcItemPath"]["binding"]
+            item = item.replace("{OPC Prefix}", "[PLC]3.")
+            item = item.replace("{BaseAddress+%d}" % (byte // 2), str(101 + byte // 2))
+            row = workbook_rows["Other/First/" + path]
+            self.assertEqual(item, "[PLC]3." + address)
+            self.assertEqual(row[8], bit)
+            self.assertEqual(row[10], item)
+            self.assertEqual(row[13:], ["Example_MB", byte])
+
+
 class ParseTests(unittest.TestCase):
     def test_hmi_filter_counts(self):
         m = X.parse(load_xsy())
@@ -78,6 +230,13 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(len(m.hmi), 217)
         self.assertGreater(len(m.ddts), 40)
         self.assertEqual(len(m.fbs), 14)
+
+    def test_hmi_filter_accepts_only_minus_one(self):
+        raw = load_xsy().replace(b'name="IsVariableHMI" value="-1"',
+                                 b'name="IsVariableHMI" value="TRUE"', 1)
+        plan = X.plan(raw, [], [], {"opcServer": SERVER})
+        self.assertEqual(plan.counts()["variables_excluded"], 280)
+        self.assertEqual(plan.counts()["variables_hmi"], 216)
 
     def test_fb_members_are_read_from_export(self):
         m = X.parse(load_xsy())
@@ -125,11 +284,10 @@ class FreshLineTests(unittest.TestCase):
         self.assertIn("T_U_DIS_STD_OUT_16", reasons["PLC0_d0_r0_s5_DDO1602"])
         self.assertNotIn("PLC0_d0_r0_s5_DDO1602", [j["name"] for _, j in self.p.tag_create])
 
-    def test_dfb_instances_become_udts(self):
-        names = [js["name"] for _, js in self.p.tag_create]
-        self.assertIn("Fill_Press", names)
-        udt_names = [js["name"] for _, js in self.p.udt_create]
-        self.assertIn("DFB_TMR", udt_names)
+    def test_dfb_instances_are_skipped_with_a_reason(self):
+        self.assertIn("DFB_TMR", dict(self.p.skipped)["Fill_Press"])
+        self.assertNotIn("Fill_Press", [js["name"] for _, js in self.p.tag_create])
+        self.assertNotIn("DFB_TMR", [js["name"] for _, js in self.p.udt_create])
 
     def test_nested_udts_come_before_their_parent(self):
         order = [js["name"] for _, js in self.p.udt_create]
@@ -160,10 +318,10 @@ class FreshLineTests(unittest.TestCase):
         self.assertEqual(js["opcServer"], SERVER)
         self.assertEqual(js["dataType"], X._elem(tn))
 
-    def test_instances_carry_only_server_and_tag(self):
+    def test_instances_carry_selected_prefix_server_and_tag(self):
         for fold, js in self.p.tag_create:
             if js["tagType"] == "UdtInstance":
-                self.assertEqual(set(js["parameters"]), {"OPC Server", "Tag"})
+                self.assertEqual(set(js["parameters"]), {"OPC Prefix", "OPC Server", "Tag"})
                 tag = js["parameters"]["Tag"]["value"]
                 self.assertTrue(tag == js["name"] or tag.endswith("[" + js["name"][1:] + "]"), tag)
 
@@ -208,7 +366,7 @@ class RerunTests(unittest.TestCase):
     def _first_commented(self, p1):
         return next(f + "/" + js["name"] for f, js in p1.tag_create if js.get("documentation"))
 
-    def test_documentation_change_in_plc_is_updated(self):
+    def test_existing_documentation_is_preserved(self):
         tags, types = [], []
         p1 = X.plan(load_xsy(), tags, types, {"opcServer": SERVER})
         apply_sim(p1, tags, types)
@@ -216,9 +374,8 @@ class RerunTests(unittest.TestCase):
         node = _find_by_path(tags, self._first_commented(p1))
         node["documentation"] = "old text"
         p2 = X.plan(load_xsy(), tags, types, {"opcServer": SERVER})
-        self.assertEqual(len(p2.tag_update), 1)
-        p3_tags = apply_sim(p2, tags, types)[0]
-        self.assertEqual(X.plan(load_xsy(), p3_tags, types, {"opcServer": SERVER}).tag_update, [])
+        self.assertEqual(p2.tag_update, [])
+        self.assertEqual(node["documentation"], "old text")
 
     def test_blank_plc_comment_never_blanks_ignition_text(self):
         tags, types = [], []
@@ -229,14 +386,14 @@ class RerunTests(unittest.TestCase):
         p2 = X.plan(load_xsy(), tags, types, {"opcServer": SERVER})
         self.assertEqual([u for u in p2.tag_update if u[0] == blank], [])
 
-    def test_sync_documentation_off_leaves_docs_alone(self):
+    def test_legacy_sync_documentation_option_cannot_change_existing_tags(self):
         tags, types = [], []
         p1 = X.plan(load_xsy(), tags, types, {"opcServer": SERVER})
         apply_sim(p1, tags, types)
         node = _find_by_path(tags, self._first_commented(p1))
         node["documentation"] = "keep me"
         p2 = X.plan(load_xsy(), tags, types,
-                    {"opcServer": SERVER, "syncDocumentation": False})
+                    {"opcServer": SERVER, "syncDocumentation": True})
         self.assertEqual(p2.tag_update, [])
 
 
@@ -379,9 +536,9 @@ class GenericTests(unittest.TestCase):
         self.assertEqual(grid["tagType"], "Folder")
         self.assertEqual([r["dataType"] for r in grid["tags"]], ["Int2Array", "Int2Array"])
 
-    def test_fb_instance_becomes_udt_with_its_public_members(self):
-        fb = _udt(self.p, "FB_Timer")
-        self.assertEqual(sorted(t["name"] for t in fb["tags"]), ["IN", "Q"])
+    def test_fb_instance_is_skipped_even_without_a_dfb_prefix(self):
+        self.assertIn("DFB type FB_Timer", dict(self.p.skipped)["Timer1"])
+        self.assertNotIn("FB_Timer", [js["name"] for _, js in self.p.udt_create])
 
     def test_array_of_udt_top_level_is_folder_of_instances(self):
         self.assertEqual(_tag(self.p, "Other/Cell_Arr", "_2")["parameters"]["Tag"]["value"], "Cell_Arr[2]")
@@ -398,6 +555,21 @@ class GenericTests(unittest.TestCase):
         self.assertIn("TON", " ".join(r for _, r in self.p.udt_skipped))
         self.assertIn("Bad1", [v for v, _ in self.p.skipped])
         self.assertNotIn("Bad1", [j["name"] for _, j in self.p.tag_create])
+
+    def test_existing_udt_folder_can_receive_a_missing_member(self):
+        tags, types = [], []
+        apply_sim(self.p, tags, types)
+        flags = _find_by_path(types, "T_Rack/Flags")
+        flags["alarms"] = [{"name": "Keep"}]
+        flags["historyEnabled"] = True
+        new_xsy = GENERIC_XSY.replace(b"ARRAY[1..2] OF T_Cell", b"ARRAY[1..3] OF T_Cell", 1)
+        plan = X.plan(new_xsy, tags, types, {"opcServer": SERVER})
+        self.assertEqual([(path, [member["name"] for member in members])
+                          for path, members in plan.udt_extend], [("T_Rack/Cells", ["_3"])])
+        apply_sim(plan, tags, types)
+        self.assertTrue(X.plan(new_xsy, tags, types, {"opcServer": SERVER}).is_noop())
+        self.assertTrue(flags["historyEnabled"])
+        self.assertEqual(flags["alarms"], [{"name": "Keep"}])
 
     def test_generic_rerun_changes_nothing(self):
         tags, types = [], []

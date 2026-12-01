@@ -1,167 +1,100 @@
 # -*- coding: utf-8 -*-
-"""Generate the XSY import Perspective project (projects/XSYImport) for Ignition 8.1.
-
-    python3 tools/xsyimport/build_view.py
-
-The view calls efc.xsyimport_gw.handle(payload) on the gateway. The planner and apply code
-live in the gateway scripting project (see tools/xsyimport/README.md); this project only holds the view.
-
-UNTESTED ON A GATEWAY. Component type names and event keys follow the 8.1 Perspective JSON
-shape, but each one is marked VERIFY below and must be checked against an export from a dev gateway.
-"""
+"""Generate the XSY import Perspective view. Run with CPython 3."""
 import json
-import os
+from pathlib import Path
+from textwrap import indent
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.join(HERE, "..", "..", "projects", "XSYImport")
-VIEW_DIR = os.path.join(ROOT, "com.inductiveautomation.perspective", "views", "XSYImport", "Import")
+from xsyimport import DEFAULT_PREFIX
 
-# ---- event scripts (run on the gateway, per session) -------------------------------------
+ROOT = Path(__file__).resolve().parents[2] / "projects" / "XSYImport"
+VIEW = ROOT / "com.inductiveautomation.perspective" / "views" / "XSYImport" / "Import"
 
-STARTUP = '''from efc import xsyimport_gw as g
-rows = g._provider_names(system.tag.getProviders())   # VERIFY: return type on 8.1
-self.view.custom.providers = [{"label": n, "value": n} for n in rows]
-self.view.custom.report = "Pick a provider, the OPC server name and a .XSY file, then Dry run."
-self.view.custom.canApply = False
-'''
+UPLOAD = """c.canApply = False
+c.uploadToken = None
+c.filename = ""
+c.uploadToken = g.upload(self.session, event.file.name, event.file.getBytes())
+c.filename = event.file.name
+c.report = "File received. Run a dry run to review the changes."
+"""
 
-DRY_RUN = '''from efc import xsyimport_gw as g
-c = self.view.custom
-if not c.provider or not c.opcServer or not c.fileB64:
-    c.report = "Provider, OPC server name and an XSY file are all required."
-    c.canApply = False
-else:
-    payload = {"provider": c.provider, "opcServer": c.opcServer, "data": c.fileB64,
-               "dryRun": True, "user": session.props.auth.user.userName,   # VERIFY: userName property
-               "layouts": []}
-    res = g.handle(payload)
-    if "error" in res:
-        c.report = res["error"]
-        c.canApply = False
-    else:
-        c.report = res["report"]
-        c.counts = "%d UDT, %d tags, %d conflicts, %d skipped" % (
-            res["counts"]["udt_create"], res["counts"]["tag_create"],
-            res["counts"]["conflicts"], res["counts"]["skipped"])
-        c.payload = payload
-        c.canApply = True
-'''
+DRY_RUN = """c.canApply = False
+result = g.dry_run(self.session, c.uploadToken, c.provider, c.opcServer, c.prefix)
+c.report = result["report"]
+c.canApply = result["canApply"]
+"""
 
-APPLY = '''from efc import xsyimport_gw as g
-c = self.view.custom
-if not c.canApply or not c.payload:
-    c.report = "Run a dry run first."
-else:
-    payload = dict(c.payload)
-    payload["dryRun"] = False
-    res = g.handle(payload)
-    if "error" in res:
-        c.report = res["error"]
-    else:
-        errs = res.get("errors", [])
-        c.report = res["report"] + "\\n\\nApplied. Errors: %d. Left after re-read: %s" % (len(errs), res.get("remaining"))
-        if errs:
-            c.report += "\\n" + "\\n".join(errs[:50])
-    c.canApply = False
-    c.payload = None
-'''
-
-ON_FILE = '''# VERIFY: name of the FileUpload event and where the uploaded bytes arrive on 8.1
-import base64
-self.view.custom.fileB64 = base64.b64encode(event.file.read()) if hasattr(event, "file") else None
-'''
+APPLY = """c.canApply = False
+c.report = g.apply(self.session, c.uploadToken, c.provider, c.opcServer, c.prefix)
+"""
 
 
-def _script_event(code):
-    return {"type": "script", "config": {"script": code}}
+def event(name, code):
+    script = ("from efc import xsyimport_gw as g\n"
+              "from efc.xsyimport import ImportRefused\n"
+              "c = self.view.custom\n"
+              "try:\n" + indent(code, "    ") +
+              "except ImportRefused as error:\n"
+              "    c.report = str(error)\n"
+              "except Exception as error:\n"
+              "    system.util.getLogger('XsyImport').error(str(error))\n"
+              "    c.report = 'Importer error. Check the Gateway logs and run a fresh dry run.'")
+    return {"component": {name: {
+        "type": "script", "scope": "G", "config": {"script": indent(script, "\t")},
+    }}}
 
 
-def _label(name, text_expr, x, y, w, h, style=None):
-    comp = {"type": "ia.display.label", "version": 0, "meta": {"name": name},
-            "position": {"x": x, "y": y, "width": w, "height": h},
-            "props": {"text": "", "style": style or {}}}
-    if text_expr:
-        comp["propConfig"] = {"props.text": {"binding": {"type": "property", "config": {"path": text_expr}}}}
-    return comp
+def component(type_name, name, props, **extra):
+    return {"type": type_name, "version": 0, "meta": {"name": name}, "props": props, **extra}
 
 
-def _button(name, text, enabled_expr, script, x, y, w, h):
-    comp = {"type": "ia.input.button", "version": 0, "meta": {"name": name},
-            "position": {"x": x, "y": y, "width": w, "height": h},
-            "props": {"text": text},
-            "events": {"component": {"onActionPerformed": _script_event(script)}}}
-    if enabled_expr:
-        comp["propConfig"] = {"props.enabled": {"binding": {"type": "property", "config": {"path": enabled_expr}}}}
-    return comp
+def bind(prop, name, bidirectional=False):
+    config = {"path": "view.custom." + name}
+    if bidirectional:
+        config["bidirectional"] = True
+    return {prop: {"binding": {"type": "property", "config": config}}}
+
+
+def field(name, label):
+    return component("ia.input.text-field", name, {"placeholder": label},
+                     propConfig=bind("props.text", name, bidirectional=True))
 
 
 def build():
-    view = {
-        "custom": {"providers": [], "provider": None, "opcServer": "", "fileB64": None,
-                   "report": "", "counts": "", "canApply": False, "payload": None},
-        "params": {},
-        "props": {"defaultSize": {"width": 900, "height": 700}, "style": {"padding": "16px"}},
-        "root": {
-            "type": "ia.container.flex",
-            "version": 0,
-            "meta": {"name": "root"},
-            "props": {"direction": "column", "gap": "10px"},
-            "events": {"component": {"onStartup": _script_event(STARTUP)}},
-            "children": [
-                _label("Title", None, 0, 0, 0, 0, {"fontSize": "20px", "fontWeight": "bold"}),
-                {"type": "ia.input.dropdown", "version": 0, "meta": {"name": "Provider"},
-                 "props": {"placeholder": "Tag provider"},
-                 "propConfig": {"props.options": {"binding": {"type": "property",
-                                                              "config": {"path": "view.custom.providers"}}},
-                                "props.value": {"binding": {"type": "property",
-                                                            "config": {"path": "view.custom.provider"}}}}},
-                {"type": "ia.input.text-field", "version": 0, "meta": {"name": "OPC"},
-                 "props": {"placeholder": "OPC server name for this project"},
-                 "propConfig": {"props.value": {"binding": {"type": "property",
-                                                            "config": {"path": "view.custom.opcServer"}}}}},
-                {"type": "ia.input.file-upload", "version": 0, "meta": {"name": "XsyFile"},   # VERIFY type name
-                 "props": {"accept": ".xsy,.XSY"},
-                 "events": {"component": {"onFileUploaded": _script_event(ON_FILE)}}},          # VERIFY event name
-                {"type": "ia.container.flex", "version": 0, "meta": {"name": "Actions"},
-                 "props": {"direction": "row", "gap": "10px"},
-                 "children": [
-                     _button("DryRun", "Dry run", None, DRY_RUN, 0, 0, 0, 0),
-                     _button("Apply", "Apply", "view.custom.canApply", APPLY, 0, 0, 0, 0)]},
-                {"type": "ia.display.label", "version": 0, "meta": {"name": "Counts"},
-                 "propConfig": {"props.text": {"binding": {"type": "property",
-                                                           "config": {"path": "view.custom.counts"}}}},
-                 "props": {"text": ""}},
-                {"type": "ia.input.text-area", "version": 0, "meta": {"name": "Report"},
-                 "props": {"readOnly": True, "style": {"fontFamily": "monospace"}},
-                 "propConfig": {"props.text": {"binding": {"type": "property",
-                                                           "config": {"path": "view.custom.report"}}}}},
-            ],
+    return {
+        "custom": {
+            "provider": "", "opcServer": "", "prefix": DEFAULT_PREFIX, "filename": "",
+            "report": "", "canApply": False, "uploadToken": None,
         },
+        "params": {},
+        "props": {"defaultSize": {"width": 900, "height": 700}},
+        "root": component("ia.container.flex", "root", {
+            "direction": "column", "style": {"padding": "16px", "gap": "10px"},
+        }, children=[
+            field("provider", "Tag provider name"),
+            field("opcServer", "OPC server name"),
+            field("prefix", "OPC item prefix"),
+            component("ia.input.file-upload", "XsyFile", {
+                "supportedFileTypes": ["xsy", "XSY"], "fileSizeLimit": 10, "maxUploads": 1,
+            }, events=event("onFileReceived", UPLOAD)),
+            component("ia.display.label", "Filename", {},
+                      propConfig=bind("props.text", "filename")),
+            component("ia.container.flex", "Actions", {
+                "direction": "row", "style": {"gap": "10px"},
+            }, children=[
+                component("ia.input.button", "DryRun", {"text": "Dry run"},
+                          events=event("onActionPerformed", DRY_RUN)),
+                component("ia.input.button", "Apply", {"text": "Apply", "enabled": False},
+                          propConfig=bind("props.enabled", "canApply"),
+                          events=event("onActionPerformed", APPLY)),
+            ]),
+            component("ia.input.text-area", "Report", {
+                "readOnly": True, "style": {"fontFamily": "monospace"},
+            }, position={"grow": 1, "basis": "240px"}, propConfig=bind("props.text", "report")),
+        ]),
     }
-    # the title text is set in the view so it renders without a binding
-    view["root"]["children"][0]["props"]["text"] = "XSY tag import"
-    return view
-
-
-def write():
-    os.makedirs(VIEW_DIR, exist_ok=True)
-    with open(os.path.join(VIEW_DIR, "view.json"), "w", encoding="utf-8") as f:
-        json.dump(build(), f, indent=2)
-        f.write("\n")
-    with open(os.path.join(VIEW_DIR, "resource.json"), "w", encoding="utf-8") as f:
-        json.dump({"scope": "G", "version": 1, "restricted": False, "overridable": True,
-                   "files": ["view.json"],
-                   "attributes": {"lastModification": {"actor": "efc-ignition-library",
-                                                       "timestamp": "2026-10-22T00:00:00Z"}}}, f, indent=2)
-        f.write("\n")
-    with open(os.path.join(ROOT, "project.json"), "w", encoding="utf-8") as f:
-        json.dump({"title": "XSYImport",
-                   "description": "Import Control Expert XSY HMI variables into the project's tag provider. "
-                                  "Needs the EFC_Tools gateway scripts (see tools/xsyimport/README.md).",
-                   "parent": "", "enabled": True, "inheritable": False}, f, indent=2)
-        f.write("\n")
 
 
 if __name__ == "__main__":
-    write()
-    print("wrote", os.path.relpath(VIEW_DIR, os.path.join(HERE, "..", "..")))
+    VIEW.mkdir(parents=True, exist_ok=True)
+    (VIEW / "view.json").write_text(json.dumps(build(), indent=2) + "\n", encoding="utf-8")
+    print("wrote", VIEW.relative_to(ROOT.parent.parent))
